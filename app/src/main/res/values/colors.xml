@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_oled">#050508</color>
+    <color name="bg_surface">#10121A</color>
+    <color name="bg_elevated">#191D2A</color>
+    <color name="bg_hud">#CC07090F</color>
+    <color name="accent_primary">#E11D48</color>
+    <color name="accent_primary_focus">#FF335E</color>
+    <color name="accent_gold">#F59E0B</color>
+    <color name="text_primary">#F8FAFC</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="border_subtle">#262B3D</color>
+    <color name="focus_ring">#FFFFFF</color>
+</resources>

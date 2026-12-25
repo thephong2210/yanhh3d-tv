@@ -1,0 +1,37 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="160dp"
+    android:height="90dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="320"
+                android:endY="180"
+                android:type="linear">
+                <item android:offset="0" android:color="#190A14" />
+                <item android:offset="0.55" android:color="#0A0B12" />
+                <item android:offset="1" android:color="#1E0910" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Subtle accent ring -->
+    <path
+        android:pathData="M160,90m-46,0a46,46 0,1 1,92 0a46,46 0,1 1,-92 0"
+        android:fillColor="#22E11D48"
+        android:strokeColor="#E11D48"
+        android:strokeWidth="3" />
+    <!-- Center play triangle -->
+    <path
+        android:pathData="M148,68 L184,90 L148,112 Z"
+        android:fillColor="#F8FAFC" />
+    <!-- Bottom accent bar -->
+    <path
+        android:pathData="M96,154 L224,154"
+        android:strokeColor="#F59E0B"
+        android:strokeWidth="3"
+        android:strokeLineCap="round" />
+</vector>

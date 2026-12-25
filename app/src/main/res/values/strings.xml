@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">YanHH3D</string>
+    <string name="brand_title">YanHH3D TV</string>
+    <string name="tab_home">Trang chủ</string>
+    <string name="tab_schedule">Lịch chiếu</string>
+    <string name="tab_rankings">Bảng xếp hạng</string>
+    <string name="tab_categories">Thể loại</string>
+    <string name="tab_library">Của tôi</string>
+    <string name="action_search">Tìm kiếm</string>
+    <string name="loading_text">Đang tải dữ liệu từ YanHH3D...</string>
+    <string name="retry">Thử lại</string>
+    <string name="watch_now">Xem ngay</string>
+    <string name="continue_watching">Tiếp tục xem</string>
+    <string name="newly_updated">Mới cập nhật</string>
+    <string name="today_schedule">Lịch chiếu hôm nay</string>
+    <string name="top_rankings">Top xem nhiều</string>
+    <string name="favorites_title">Phim yêu thích</string>
+    <string name="history_title">Lịch sử đã xem</string>
+    <string name="load_more">Tải thêm phim</string>
+    <string name="search_hint">Nhập tên phim hoạt hình 3D...</string>
+    <string name="search_button">Tìm</string>
+    <string name="no_results">Không tìm thấy phim phù hợp.</string>
+    <string name="empty_library">Chưa có phim yêu thích hoặc lịch sử xem nào.</string>
+</resources>

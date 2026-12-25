@@ -1,0 +1,31 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+captures/
+
+# Machine-local config
+local.properties
+.agents/
+
+# IDE files
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+# Signing keys & secrets
+*.jks
+*.keystore
+*.p12
+*.pem
+
+# OS junk
+.DS_Store
+Thumbs.db
+Desktop.ini
