@@ -6,6 +6,10 @@ import com.yanhh3d.tv.model.MovieItem;
 import com.yanhh3d.tv.model.SeriesDetail;
 import com.yanhh3d.tv.model.ServerOption;
 
+import org.json.JSONObject;
+
+import okhttp3.HttpUrl;
+
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -21,6 +25,59 @@ import java.util.regex.Pattern;
 public final class YanParser {
 
     public static final String BASE_URL = "https://yanhh3d.ee";
+    private static volatile String activeBaseUrl = BASE_URL;
+
+    public static String getBaseUrl() {
+        return activeBaseUrl;
+    }
+
+    public static void setBaseUrl(String baseUrl) {
+        if (baseUrl == null || baseUrl.trim().isEmpty()) {
+            activeBaseUrl = BASE_URL;
+            return;
+        }
+        String u = baseUrl.trim();
+        for (int i = 0; i < u.length(); i++) {
+            char c = u.charAt(i);
+            if (c <= 0x20 || c == 0x7F) {
+                activeBaseUrl = BASE_URL;
+                return;
+            }
+        }
+        String lower = u.toLowerCase(Locale.ROOT);
+        if (lower.contains("://")) {
+            if (!lower.startsWith("https://") && !lower.startsWith("http://")) {
+                activeBaseUrl = BASE_URL;
+                return;
+            }
+        } else {
+            u = "https://" + u;
+        }
+        HttpUrl parsed = HttpUrl.parse(u);
+        if (parsed == null) {
+            activeBaseUrl = BASE_URL;
+            return;
+        }
+        String scheme = parsed.scheme();
+        if (!"https".equals(scheme) && !"http".equals(scheme)) {
+            activeBaseUrl = BASE_URL;
+            return;
+        }
+        if (!parsed.username().isEmpty() || !parsed.password().isEmpty()
+                || parsed.query() != null || parsed.fragment() != null) {
+            activeBaseUrl = BASE_URL;
+            return;
+        }
+        String host = parsed.host();
+        if (host == null || !host.contains(".")) {
+            activeBaseUrl = BASE_URL;
+            return;
+        }
+        int port = parsed.port();
+        activeBaseUrl = (port == HttpUrl.defaultPort(scheme))
+                ? (scheme + "://" + host)
+                : (scheme + "://" + host + ":" + port);
+    }
 
     public static final List<ServerOption> DEFAULT_SERVERS = Collections.unmodifiableList(Arrays.asList(
             new ServerOption("vip4ktm_v2", "Thuyết minh 4K V2"),
@@ -52,7 +109,28 @@ public final class YanParser {
     private static final Pattern SERVER_BTN_PATTERN = Pattern.compile("class=[\"'][^\"']*btn3dsv[^\"']*[\"'][^>]*data-type=[\"']([^\"']+)[\"'][^>]*>(.*?)</span>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
     private static final Pattern IFRAME_SRC_PATTERN = Pattern.compile("<iframe[^>]+src=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
     private static final Pattern NUM_ENTITY_PATTERN = Pattern.compile("&#(x?[0-9a-fA-F]+);");
+    private static final Pattern EP_KEYWORD_NUM_PATTERN = Pattern.compile("(?:tap|ep|chapter)[-_]?(\\d+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern EP_NUM_PATTERN = Pattern.compile("(\\d+)");
+    private static final Pattern DETAIL_H1_PATTERN = Pattern.compile("<h1[^>]*class=[\"'][^\"']*film-name[^\"']*[\"'][^>]*>(.*?)</h1>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern OG_TITLE_PATTERN = Pattern.compile("<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern REAL_NAME_PATTERN = Pattern.compile("<h2[^>]*class=[\"'][^\"']*film-name-real[^\"']*[\"'][^>]*>(.*?)</h2>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern OG_IMAGE_PATTERN = Pattern.compile("<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern META_DESC_PATTERN = Pattern.compile("<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern INFO_DURATION_PATTERN = Pattern.compile("Thời lượng:\\s*</span>\\s*<span[^>]*>(.*?)</span>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern INFO_STATUS_PATTERN = Pattern.compile("Trạng thái:\\s*</span>\\s*<span[^>]*>(.*?)</span>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern INFO_SCHEDULE_PATTERN = Pattern.compile("Lịch chiếu:\\s*</span>\\s*<span[^>]*>(.*?)</span>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern ANCHOR_INNER_PATTERN = Pattern.compile("<a[^>]*>(.*?)</a>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern BTN_PLAY_HREF_FIRST = Pattern.compile("href=[\"']([^\"']+)[\"'][^>]*class=[\"'][^\"']*btn-play[^\"']*[\"']", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern BTN_PLAY_CLASS_FIRST = Pattern.compile("class=[\"'][^\"']*btn-play[^\"']*[\"'][^>]*href=[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern GRID_SPLIT_PATTERN = Pattern.compile("<div[^>]*class=[\"'][^\"']*flw-item[^\"']*[\"'][^>]*>");
+    private static final Pattern TOP_SPLIT_PATTERN = Pattern.compile("<li[^>]*class=[\"'][^\"']*item-top[^\"']*[\"'][^>]*>");
+    private static final Pattern LI_SPLIT_PATTERN = Pattern.compile("<li\\b[^>]*>");
+    private static final Pattern NON_DIGIT_PATTERN = Pattern.compile("\\D+");
+    private static final Pattern WS_PATTERN = Pattern.compile("\\s+");
+    private static final String[] AD_IFRAME_HINTS = {
+            "doubleclick", "googlesyndication", "google-analytics", "googletagmanager",
+            "facebook.com", "adservice", "popads", "exoclick", "about:blank"
+    };
 
     private YanParser() {}
 
@@ -136,12 +214,11 @@ public final class YanParser {
         if (html == null || html.isEmpty()) {
             return list;
         }
-        String[] parts = html.split("<div[^>]*class=[\"'][^\"']*flw-item[^\"']*[\"'][^>]*>");
+        String[] parts = GRID_SPLIT_PATTERN.split(html);
         Set<String> seenUrls = new LinkedHashSet<>();
         for (int i = 1; i < parts.length; i++) {
             String block = parts[i];
-            // Bound block before any sidebar or unrelated footer if last item
-            int nextLimit = Math.min(block.length(), 3500);
+            int nextLimit = Math.min(block.length(), 8000);
             String chunk = block.substring(0, nextLimit);
 
             String subBadge = cleanText(findGroup1(TICK_SUB_PATTERN, chunk));
@@ -181,14 +258,15 @@ public final class YanParser {
         String section = start >= 0
                 ? html.substring(start, Math.min(html.length(), start + 30000))
                 : html;
-        String[] parts = section.split("<li[^>]*class=[\"'][^\"']*item-top[^\"']*[\"'][^>]*>");
+        String[] parts = TOP_SPLIT_PATTERN.split(section);
+        Set<String> seenUrls = new LinkedHashSet<>();
         for (int i = 1; i < parts.length; i++) {
-            String block = parts[i].substring(0, Math.min(parts[i].length(), 2200));
+            String block = parts[i].substring(0, Math.min(parts[i].length(), 2400));
             String rankStr = cleanText(findBetween(block, "<div class=\"film-number\">", "</div>"));
             int rank = i;
             try {
                 if (!rankStr.isEmpty()) {
-                    rank = Integer.parseInt(rankStr.replaceAll("\\D+", ""));
+                    rank = Integer.parseInt(NON_DIGIT_PATTERN.matcher(rankStr).replaceAll(""));
                 }
             } catch (NumberFormatException ignored) {
                 rank = i;
@@ -200,7 +278,7 @@ public final class YanParser {
                 title = cleanText(findGroup1(ALT_ATTR_PATTERN, block));
             }
             String badge = cleanText(findBetween(block, "<span class=\"fdi-item\">", "</span>"));
-            if (!url.isEmpty() && !title.isEmpty()) {
+            if (!url.isEmpty() && !title.isEmpty() && seenUrls.add(url)) {
                 list.add(new MovieItem(title, url, poster, badge, "TOP #" + rank, rank));
             }
         }
@@ -212,7 +290,7 @@ public final class YanParser {
         if (html == null || html.isEmpty()) {
             return list;
         }
-        String[] items = html.split("<li\\b[^>]*>");
+        String[] items = LI_SPLIT_PATTERN.split(html);
         Set<String> seen = new LinkedHashSet<>();
         for (int i = 1; i < items.length; i++) {
             String block = items[i];
@@ -273,13 +351,13 @@ public final class YanParser {
 
         String title = cleanText(findBetween(html, "<h1 class=\"film-name dynamic-name\">", "</h1>"));
         if (title.isEmpty()) {
-            title = cleanText(findRegexGroup(html, "<h1[^>]*class=[\"'][^\"']*film-name[^\"']*[\"'][^>]*>(.*?)</h1>"));
+            title = cleanText(findGroup1(DETAIL_H1_PATTERN, html));
         }
         if (title.isEmpty()) {
-            title = cleanText(findRegexGroup(html, "<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']"));
+            title = cleanText(findGroup1(OG_TITLE_PATTERN, html));
         }
 
-        String originalTitle = cleanText(findRegexGroup(html, "<h2[^>]*class=[\"'][^\"']*film-name-real[^\"']*[\"'][^>]*>(.*?)</h2>"));
+        String originalTitle = cleanText(findGroup1(REAL_NAME_PATTERN, html));
 
         String posterUrl = "";
         int posterAreaIdx = html.indexOf("anisc-poster");
@@ -288,7 +366,7 @@ public final class YanParser {
             posterUrl = normalizeUrl(findGroup1(IMG_SRC_PATTERN, posterChunk));
         }
         if (posterUrl.isEmpty()) {
-            posterUrl = normalizeUrl(findRegexGroup(html, "<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']"));
+            posterUrl = normalizeUrl(findGroup1(OG_IMAGE_PATTERN, html));
         }
 
         String description = "";
@@ -298,7 +376,7 @@ public final class YanParser {
             description = cleanText(findBetween(descBlock, "<div class=\"text\">", "</div>"));
         }
         if (description.isEmpty()) {
-            description = cleanText(findRegexGroup(html, "<meta[^>]+name=[\"']description[\"'][^>]+content=[\"']([^\"']+)[\"']"));
+            description = cleanText(findGroup1(META_DESC_PATTERN, html));
         }
 
         String duration = "";
@@ -309,9 +387,9 @@ public final class YanParser {
         int infoIdx = html.indexOf("anisc-info");
         if (infoIdx >= 0) {
             String infoBlock = html.substring(infoIdx, Math.min(html.length(), infoIdx + 5000));
-            duration = cleanText(findRegexGroup(infoBlock, "Thời lượng:\\s*</span>\\s*<span[^>]*>(.*?)</span>"));
-            status = cleanText(findRegexGroup(infoBlock, "Trạng thái:\\s*</span>\\s*<span[^>]*>(.*?)</span>"));
-            schedule = cleanText(findRegexGroup(infoBlock, "Lịch chiếu:\\s*</span>\\s*<span[^>]*>(.*?)</span>"));
+            duration = cleanText(findGroup1(INFO_DURATION_PATTERN, infoBlock));
+            status = cleanText(findGroup1(INFO_STATUS_PATTERN, infoBlock));
+            schedule = cleanText(findGroup1(INFO_SCHEDULE_PATTERN, infoBlock));
 
             int cateIdx = infoBlock.indexOf("item-cate");
             if (cateIdx >= 0) {
@@ -320,7 +398,7 @@ public final class YanParser {
                 if (divEnd > 0) {
                     cateBlock = cateBlock.substring(0, divEnd);
                 }
-                Matcher gm = Pattern.compile("<a[^>]*>(.*?)</a>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(cateBlock);
+                Matcher gm = ANCHOR_INNER_PATTERN.matcher(cateBlock);
                 while (gm.find()) {
                     String g = cleanText(gm.group(1));
                     if (!g.isEmpty() && !genres.contains(g)) {
@@ -332,9 +410,9 @@ public final class YanParser {
 
         List<EpisodeItem> episodes = parseEpisodes(html, postId);
         if (episodes.isEmpty()) {
-            String playHref = normalizeUrl(findRegexGroup(html, "href=[\"']([^\"']+)[\"'][^>]*class=[\"'][^\"']*btn-play[^\"']*[\"']"));
+            String playHref = normalizeUrl(findGroup1(BTN_PLAY_HREF_FIRST, html));
             if (playHref.isEmpty()) {
-                playHref = normalizeUrl(findRegexGroup(html, "class=[\"'][^\"']*btn-play[^\"']*[\"'][^>]*href=[\"']([^\"']+)[\"']"));
+                playHref = normalizeUrl(findGroup1(BTN_PLAY_CLASS_FIRST, html));
             }
             if (!playHref.isEmpty()) {
                 String slug = extractEpSlugFromUrl(playHref);
@@ -345,10 +423,12 @@ public final class YanParser {
         }
 
         List<ServerOption> servers = parseServers(html);
+        String normalizedPageUrl = normalizeUrl(pageUrl);
+        List<MovieItem> related = parseRelatedMovies(html, normalizedPageUrl);
 
         return new SeriesDetail(
                 postId,
-                normalizeUrl(pageUrl),
+                normalizedPageUrl,
                 title,
                 originalTitle,
                 posterUrl,
@@ -358,8 +438,38 @@ public final class YanParser {
                 description,
                 genres,
                 episodes,
-                servers
+                servers,
+                related
         );
+    }
+
+    public static List<MovieItem> parseRelatedMovies(String html, String selfUrl) {
+        if (html == null || html.isEmpty()) {
+            return Collections.emptyList();
+        }
+        int marker = html.indexOf("block_area-category");
+        if (marker < 0) marker = html.indexOf("related");
+        if (marker < 0) {
+            marker = html.indexOf("Có thể bạn thích");
+        }
+        if (marker < 0) {
+            return Collections.emptyList();
+        }
+        int end = Math.min(html.length(), marker + 45000);
+        List<MovieItem> parsed = parseMovieGrid(html.substring(marker, end));
+        if (parsed.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<MovieItem> filtered = new ArrayList<>();
+        for (MovieItem m : parsed) {
+            if (selfUrl == null || selfUrl.isEmpty() || !selfUrl.equals(m.url)) {
+                filtered.add(m);
+            }
+            if (filtered.size() >= 12) {
+                break;
+            }
+        }
+        return filtered;
     }
 
     public static List<EpisodeItem> parseEpisodes(String html, String fallbackPostId) {
@@ -418,12 +528,23 @@ public final class YanParser {
             return null;
         }
         Matcher m = IFRAME_SRC_PATTERN.matcher(playerResponse);
-        if (m.find()) {
+        while (m.find()) {
             String src = unescapeHtml(m.group(1).trim());
             if (src.startsWith("//")) {
                 src = "https:" + src;
             }
-            if (src.startsWith("http://") || src.startsWith("https://")) {
+            String lower = src.toLowerCase(Locale.ROOT);
+            if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+                continue;
+            }
+            boolean isAd = false;
+            for (String hint : AD_IFRAME_HINTS) {
+                if (lower.contains(hint)) {
+                    isAd = true;
+                    break;
+                }
+            }
+            if (!isAd) {
                 return src;
             }
         }
@@ -484,6 +605,16 @@ public final class YanParser {
             boolean preferDubbed,
             boolean prefer4k,
             Set<String> excludedTypes) {
+        return buildRemainingCandidateOrder(available, preferredType, preferDubbed, prefer4k, excludedTypes, null);
+    }
+
+    public static List<ServerOption> buildRemainingCandidateOrder(
+            List<ServerOption> available,
+            String preferredType,
+            boolean preferDubbed,
+            boolean prefer4k,
+            Set<String> excludedTypes,
+            ServerHealthTracker healthTracker) {
         Set<String> excluded = excludedTypes == null ? Collections.emptySet() : excludedTypes;
         Map<String, ServerOption> remaining = new LinkedHashMap<>();
 
@@ -500,7 +631,15 @@ public final class YanParser {
                 remaining.put(s.type, s);
             }
         }
-        return new ArrayList<>(remaining.values());
+        List<ServerOption> ordered = new ArrayList<>(remaining.values());
+        if (healthTracker != null) {
+            ordered.sort((a, b) -> {
+                int scoreA = scoreServer(a, preferredType, preferDubbed, prefer4k) + healthTracker.scoreAdjustment(a.type);
+                int scoreB = scoreServer(b, preferredType, preferDubbed, prefer4k) + healthTracker.scoreAdjustment(b.type);
+                return Integer.compare(scoreB, scoreA);
+            });
+        }
+        return ordered;
     }
 
     private static int scoreServer(ServerOption s, String preferredType, boolean preferDubbed, boolean prefer4k) {
@@ -629,15 +768,26 @@ public final class YanParser {
         if (slug == null || slug.isEmpty()) {
             return 0;
         }
-        Matcher m = EP_NUM_PATTERN.matcher(slug);
-        if (m.find()) {
+        Matcher kw = EP_KEYWORD_NUM_PATTERN.matcher(slug);
+        int kwMatch = -1;
+        while (kw.find()) {
             try {
-                return Integer.parseInt(m.group(1));
+                kwMatch = Integer.parseInt(kw.group(1));
             } catch (NumberFormatException ignored) {
-                return 0;
             }
         }
-        return 0;
+        if (kwMatch >= 0) {
+            return kwMatch;
+        }
+        Matcher m = EP_NUM_PATTERN.matcher(slug);
+        int last = 0;
+        while (m.find()) {
+            try {
+                last = Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return last;
     }
 
     public static String normalizeUrl(String raw) {
@@ -645,14 +795,17 @@ public final class YanParser {
             return "";
         }
         String u = unescapeHtml(raw.trim());
-        if (u.isEmpty() || u.startsWith("#") || u.startsWith("data:") || u.startsWith("javascript:")) {
+        if (u.isEmpty() || u.startsWith("#")) {
             return "";
         }
         if (u.startsWith("//")) {
-            return "https:" + u;
+            u = "https:" + u;
+        } else if (u.startsWith("/")) {
+            u = activeBaseUrl + u;
         }
-        if (u.startsWith("/")) {
-            return BASE_URL + u;
+        String lower = u.toLowerCase(Locale.ROOT);
+        if (!lower.startsWith("https://") && !lower.startsWith("http://")) {
+            return "";
         }
         return u;
     }
@@ -662,7 +815,7 @@ public final class YanParser {
             return "";
         }
         String noTags = TAG_PATTERN.matcher(raw).replaceAll(" ");
-        return unescapeHtml(noTags).replace('\u00A0', ' ').replaceAll("\\s+", " ").trim();
+        return WS_PATTERN.matcher(unescapeHtml(noTags).replace('\u00A0', ' ')).replaceAll(" ").trim();
     }
 
     public static String unescapeHtml(String s) {
@@ -699,49 +852,18 @@ public final class YanParser {
     }
 
     static String extractJsonField(String json, String fieldName) {
-        String key = "\"" + fieldName + "\"";
-        int idx = json.indexOf(key);
-        if (idx < 0) {
+        if (json == null || json.trim().isEmpty() || fieldName == null || fieldName.isEmpty()) {
             return null;
         }
-        int colon = json.indexOf(':', idx + key.length());
-        if (colon < 0) {
-            return null;
-        }
-        int startQuote = json.indexOf('"', colon + 1);
-        if (startQuote < 0) {
-            return null;
-        }
-        StringBuilder raw = new StringBuilder();
-        boolean escaped = false;
-        for (int i = startQuote + 1; i < json.length(); i++) {
-            char c = json.charAt(i);
-            if (escaped) {
-                if (c == 'n') raw.append('\n');
-                else if (c == 'r') raw.append('\r');
-                else if (c == 't') raw.append('\t');
-                else if (c == 'u' && i + 4 < json.length()) {
-                    String hex = json.substring(i + 1, i + 5);
-                    try {
-                        raw.append((char) Integer.parseInt(hex, 16));
-                        i += 4;
-                    } catch (NumberFormatException e) {
-                        raw.append("\\u").append(hex);
-                        i += 4;
-                    }
-                } else {
-                    raw.append(c);
-                }
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == '"') {
-                return raw.toString();
-            } else {
-                raw.append(c);
+        try {
+            JSONObject obj = new JSONObject(json.trim());
+            if (!obj.has(fieldName) || obj.isNull(fieldName)) {
+                return null;
             }
+            return obj.optString(fieldName, null);
+        } catch (Exception ignored) {
+            return null;
         }
-        return raw.toString();
     }
 
     private static String findGroup1(Pattern p, String text) {
@@ -758,14 +880,6 @@ public final class YanParser {
         }
         Matcher m = p.matcher(text);
         return m.find() ? m.group(0) : "";
-    }
-
-    private static String findRegexGroup(String text, String regex) {
-        if (text == null || text.isEmpty()) {
-            return "";
-        }
-        Matcher m = Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(text);
-        return m.find() && m.groupCount() >= 1 ? (m.group(1) == null ? "" : m.group(1)) : "";
     }
 
     private static String findBetween(String text, String open, String close) {
