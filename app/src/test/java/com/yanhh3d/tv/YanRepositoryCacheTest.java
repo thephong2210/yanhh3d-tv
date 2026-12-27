@@ -3,6 +3,7 @@ package com.yanhh3d.tv;
 import com.yanhh3d.tv.data.YanParser;
 import com.yanhh3d.tv.data.YanRepository;
 
+import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -20,15 +21,32 @@ public class YanRepositoryCacheTest {
     @Rule
     public TemporaryFolder tempFolder = new TemporaryFolder();
 
+    @After
+    public void tearDown() {
+        YanRepository.resetForTest();
+    }
+
     @Test
-    public void initCacheDir_configuresBounded8MbHttpCache() throws Exception {
-        File cacheDir = tempFolder.newFolder("http_cache");
-        YanRepository.initCacheDir(cacheDir);
-        OkHttpClient client = YanRepository.getInstance().getHttpClient();
-        Cache cache = client.cache();
-        assertNotNull(cache);
-        assertEquals(8L * 1024L * 1024L, cache.maxSize());
-        assertEquals(cacheDir, cache.directory());
+    public void initCacheDirs_configuresSeparateHtmlAndImageCachesAndUncachedClient() throws Exception {
+        File htmlDir = tempFolder.newFolder("http_cache");
+        File imgDir = tempFolder.newFolder("img_cache");
+        YanRepository.initCacheDir(htmlDir);
+        YanRepository.initImageCacheDir(imgDir);
+
+        YanRepository repo = YanRepository.getInstance();
+        OkHttpClient htmlClient = repo.getHttpClient();
+        Cache htmlCache = htmlClient.cache();
+        assertNotNull(htmlCache);
+        assertEquals(YanRepository.HTTP_DISK_CACHE_BYTES, htmlCache.maxSize());
+        assertEquals(htmlDir, htmlCache.directory());
+
+        OkHttpClient imgClient = repo.getImageHttpClient();
+        Cache imgCache = imgClient.cache();
+        assertNotNull(imgCache);
+        assertEquals(YanRepository.IMAGE_DISK_CACHE_BYTES, imgCache.maxSize());
+        assertEquals(imgDir, imgCache.directory());
+
+        assertNull(repo.getSharedHttpClientNoCache().cache());
     }
 
     @Test

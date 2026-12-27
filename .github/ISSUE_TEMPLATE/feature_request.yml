@@ -1,0 +1,15 @@
+name: Feature Request
+description: Đề xuất tính năng mới cho YanHH3D TV
+title: "[Feature]: "
+labels: [ enhancement ]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Tính năng bạn muốn đề xuất
+    validations:
+      required: true
+  - type: textarea
+    id: benefit
+    attributes:
+      label: Lợi ích khi dùng trên Android TV

@@ -1,0 +1,24 @@
+name: Bug Report
+description: Báo lỗi khi chạy YanHH3D TV trên Android TV / Google TV
+title: "[Bug]: "
+labels: [ bug ]
+body:
+  - type: input
+    id: tv_model
+    attributes:
+      label: Dòng TV & phiên bản Android TV
+      placeholder: Ví dụ: TCL C645 / Android 11 / 1.5 GB RAM
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Mô tả lỗi & các bước tái hiện
+      placeholder: Mô tả chuyện gì xảy ra và cách tái hiện...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logcat / Chẩn đoán (nếu có)
+      render: shell
