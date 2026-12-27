@@ -1,13 +1,18 @@
 package com.yanhh3d.tv.ui;
 
 import android.annotation.SuppressLint;
+import android.app.ActivityManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.hardware.display.DisplayManager;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.AudioPlaybackConfiguration;
+import android.media.audiofx.LoudnessEnhancer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -25,6 +30,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
@@ -68,6 +74,8 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.yanhh3d.tv.R;
+import com.yanhh3d.tv.data.RequestHandle;
+import com.yanhh3d.tv.data.SessionEpisodeStore;
 import com.yanhh3d.tv.data.WatchStore;
 import com.yanhh3d.tv.data.YanParser;
 import com.yanhh3d.tv.data.YanRepository;
@@ -79,6 +87,7 @@ import com.yanhh3d.tv.util.ImageLoader;
 import com.yanhh3d.tv.util.LocalHlsProxyServer;
 import com.yanhh3d.tv.util.PlaybackStallWatchdog;
 import com.yanhh3d.tv.util.PlayerHostPolicy;
+import com.yanhh3d.tv.util.SeekCoalescer;
 import com.yanhh3d.tv.util.SmoothVideoRenderer;
 import com.yanhh3d.tv.util.UiUtils;
 
@@ -115,6 +124,7 @@ public class PlayerActivity extends AppCompatActivity {
     public static final String EXTRA_EPISODES = "extra_episodes";
     public static final String EXTRA_EP_INDEX = "extra_ep_index";
     public static final String EXTRA_SERVERS = "extra_servers";
+    public static final String EXTRA_SESSION_TOKEN = "extra_session_token";
 
     // Desktop Linux Chrome UA keeps JWPlayer out of mobile touch-only control mode
     // so single center OK/tap toggles Play/Pause immediately and Arrow keys seek.
@@ -130,24 +140,27 @@ public class PlayerActivity extends AppCompatActivity {
     private static final long WATCHDOG_POLL_INTERVAL_MS = 2000L;
     private static final long DOWNGRADE_BANNER_DURATION_MS = 5500L;
     private static final long PROGRESS_SAVE_INTERVAL_MS = 10_000L;
-    private static final long SKIP_INTRO_MS = 85_000L;
     private static final long SEEK_COMMIT_DELAY_MS = 320L;
     private static final long PREFETCH_NEXT_EP_DELAY_MS = 15_000L;
+    private static final long DOUBLE_BACK_EXIT_MS = 2000L;
     private static final int NEXT_EP_COUNTDOWN_SECONDS = 5;
+    private static final int[] SLEEP_TIMER_MODES = {0, 15, 30, 45, 60, -1}; // -1 = end of episode
 
     private YanRepository repo;
     private WatchStore store;
     private volatile OkHttpClient hlsPatchClient;
     private volatile OkHttpClient nativeSegmentHttpClient;
+    private RequestHandle activeResolveHandle;
 
     private ViewGroup playerRoot;
     private FrameLayout playerSurfaceContainer;
     private SurfaceView playerSurface;
     private FrameLayout customViewContainer;
     private WebView webView;
-    private View hudOverlay, hudDrawer, loadingView, errorView, hudProgressRow;
+    private View hudOverlay, hudDrawer, loadingView, rebufferingView, errorView, hudProgressRow;
     private View hudBtnBack, hudBtnReload, hudBtnSkipIntro, hudBtnPrevEp, hudBtnSeekBack, hudBtnPlayPause, hudBtnSeekFwd, hudBtnNextEp;
     private View hudBtnAutoSmooth, hudBtnAutoNext;
+    private TextView txtHudSkipIntro, hudBtnSleep, hudBtnAudioBoost, hudBtnIntroSec;
     private View nextEpOverlay, btnNextEpNow, btnNextEpCancel;
     private ImageView hudIconPlayPause;
     private ProgressBar hudProgressBar;
@@ -187,22 +200,60 @@ public class PlayerActivity extends AppCompatActivity {
     private ExoPlayer exoPlayer;
     private AdaptiveFramePacer framePacer;
     private LocalHlsProxyServer localHlsProxy;
-    private final AtomicInteger proxySessionCounter = new AtomicInteger(0);
     private final AtomicInteger fragResolveCounter = new AtomicInteger(0);
     private volatile int activeProxySessionToken = -1;
     private volatile boolean nativePlaybackActive = false;
+    private volatile boolean webViewRendererLostDuringNative = false;
     private volatile boolean renderedFirstFrameForLoad = false;
     private boolean forceWebViewFallbackForLoad = false;
     private boolean wasPlayingBeforePause = false;
     private long pendingResumePositionMs = -1L;
     private boolean showedResumeToastForLoad = false;
-    private long pendingSeekDeltaMs = 0L;
-    private long pendingSeekBaseMs = -1L;
+    private final SeekCoalescer seekCoalescer = new SeekCoalescer();
     private int nextEpCountdownRemaining = 0;
     private boolean prefetchedNextForLoad = false;
     private int prefetchedNextForToken = -1;
     private float lastAppliedSurfaceFrameRate = 0f;
     private VideoSize currentVideoSize = VideoSize.UNKNOWN;
+    private long lastBackPressedMs = 0L;
+    private int sleepTimerModeIndex = 0;
+    private long sleepTimerEndElapsedMs = -1L;
+    private LoudnessEnhancer loudnessEnhancer;
+    @OptIn(markerClass = UnstableApi.class)
+    private int loudnessEnhancerSessionId = C.AUDIO_SESSION_ID_UNSET;
+    private DisplayManager displayManager;
+    private DisplayManager.DisplayListener displayListener;
+    private boolean noisyReceiverRegistered = false;
+    private int midEpisodeStallCount = 0;
+    private long midEpisodeRebufferStartMs = -1L;
+    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction()) && isPlayingState) {
+                togglePlayPause(null);
+                showFeedback("Đã tạm dừng (ngắt âm thanh Bluetooth/tai nghe)");
+            }
+        }
+    };
+    private final Runnable sleepTimerCheckTask = new Runnable() {
+        @Override
+        public void run() {
+            if (isFinishing() || isDestroyed() || sleepTimerEndElapsedMs <= 0L) {
+                return;
+            }
+            if (SystemClock.elapsedRealtime() >= sleepTimerEndElapsedMs) {
+                sleepTimerModeIndex = 0;
+                sleepTimerEndElapsedMs = -1L;
+                if (isPlayingState) {
+                    togglePlayPause(null);
+                }
+                showFeedback("Đã hết giờ hẹn tắt");
+                updateDrawerUtilityButtons();
+                return;
+            }
+            handler.postDelayed(this, 15_000L);
+        }
+    };
     private final ConcurrentHashMap<Integer, String> resolvedSegmentUrlCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, PendingFragResolve> pendingFragResolves = new ConcurrentHashMap<>();
 
@@ -231,9 +282,11 @@ public class PlayerActivity extends AppCompatActivity {
     private final Runnable hideHudTask = this::hideHud;
     private final Runnable hideFeedbackTask = () -> {
         if (txtSeekFeedback != null) txtSeekFeedback.setVisibility(View.GONE);
+        updateTransientBannerMargins();
     };
     private final Runnable hideDowngradeBannerTask = () -> {
         if (txtAutoDowngradeBanner != null) txtAutoDowngradeBanner.setVisibility(View.GONE);
+        updateTransientBannerMargins();
     };
     private final Runnable hudProgressUpdateTask = new Runnable() {
         @Override
@@ -336,42 +389,116 @@ public class PlayerActivity extends AppCompatActivity {
         setContentView(R.layout.activity_player);
 
         repo = YanRepository.getInstance();
-        store = new WatchStore(this);
+        store = WatchStore.getInstance(this);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
-        ImageLoader.clearMemoryCache();
-        YanRepository.trimMemoryCache();
+        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        ImageLoader.trimToHalf();
+        YanRepository.trimHtmlMemoryCacheOnly();
 
         readExtras();
         bindViews();
         setupNativeSurface();
         setupWebView();
         setupHud();
+        registerDisplayRefreshListener();
 
+        loadCurrentEpisode(null, true);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        commitPendingSeek();
+        saveCurrentPlaybackProgress();
+        setIntent(intent);
+        readExtras();
+        manualPin4k = false;
+        downgradedTo1080pForEpisode = false;
+        pendingResumePositionMs = -1L;
+        dismissHudSilently();
         loadCurrentEpisode(null, true);
     }
 
     @Override
     protected void onStart() {
         super.onStart();
-        ImageLoader.clearMemoryCache();
-        YanRepository.trimMemoryCache();
+        ImageLoader.trimToHalf();
+        if (!noisyReceiverRegistered) {
+            try {
+                registerReceiver(noisyReceiver, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+                noisyReceiverRegistered = true;
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (noisyReceiverRegistered) {
+            try {
+                unregisterReceiver(noisyReceiver);
+            } catch (Throwable ignored) {
+            }
+            noisyReceiverRegistered = false;
+        }
+    }
+
+    private void registerDisplayRefreshListener() {
+        if (displayManager == null || displayListener != null) {
+            return;
+        }
+        displayListener = new DisplayManager.DisplayListener() {
+            @Override
+            public void onDisplayAdded(int displayId) {}
+
+            @Override
+            public void onDisplayRemoved(int displayId) {}
+
+            @Override
+            public void onDisplayChanged(int displayId) {
+                if (displayId != Display.DEFAULT_DISPLAY || framePacer == null || displayManager == null) {
+                    return;
+                }
+                Display d = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+                if (d != null && d.getRefreshRate() > 10f) {
+                    framePacer.updateReportedDisplayRefreshHz(d.getRefreshRate());
+                }
+            }
+        };
+        try {
+            displayManager.registerDisplayListener(displayListener, handler);
+        } catch (Throwable ignored) {
+        }
     }
 
     @SuppressWarnings("unchecked")
     private void readExtras() {
-        seriesUrl = getIntent().getStringExtra(EXTRA_SERIES_URL);
-        seriesTitle = getIntent().getStringExtra(EXTRA_SERIES_TITLE);
-        seriesPoster = getIntent().getStringExtra(EXTRA_SERIES_POSTER);
-        postId = getIntent().getStringExtra(EXTRA_POST_ID);
-        currentEpIndex = getIntent().getIntExtra(EXTRA_EP_INDEX, 0);
+        Intent intent = getIntent();
+        seriesUrl = intent.getStringExtra(EXTRA_SERIES_URL);
+        seriesTitle = intent.getStringExtra(EXTRA_SERIES_TITLE);
+        seriesPoster = intent.getStringExtra(EXTRA_SERIES_POSTER);
+        postId = intent.getStringExtra(EXTRA_POST_ID);
+        currentEpIndex = intent.getIntExtra(EXTRA_EP_INDEX, 0);
 
-        Object epsObj = getIntent().getSerializableExtra(EXTRA_EPISODES);
-        if (epsObj instanceof ArrayList<?>) {
-            episodes = (ArrayList<EpisodeItem>) epsObj;
-        }
-        Object srvObj = getIntent().getSerializableExtra(EXTRA_SERVERS);
-        if (srvObj instanceof ArrayList<?>) {
-            initialServers = new ArrayList<>((ArrayList<ServerOption>) srvObj);
+        String sessionToken = intent.getStringExtra(EXTRA_SESSION_TOKEN);
+        SessionEpisodeStore.SessionData session = SessionEpisodeStore.get(sessionToken);
+        if (session != null && !session.episodes.isEmpty()) {
+            episodes = new ArrayList<>(session.episodes);
+            initialServers = new ArrayList<>(session.servers);
+        } else {
+            Object epsObj = intent.getSerializableExtra(EXTRA_EPISODES);
+            if (epsObj instanceof ArrayList<?>) {
+                episodes = (ArrayList<EpisodeItem>) epsObj;
+            } else {
+                episodes = new ArrayList<>();
+            }
+            Object srvObj = intent.getSerializableExtra(EXTRA_SERVERS);
+            if (srvObj instanceof ArrayList<?>) {
+                initialServers = new ArrayList<>((ArrayList<ServerOption>) srvObj);
+            } else {
+                initialServers = new ArrayList<>();
+            }
         }
         servers = new ArrayList<>(initialServers);
         if (currentEpIndex < 0 || currentEpIndex >= episodes.size()) {
@@ -409,6 +536,10 @@ public class PlayerActivity extends AppCompatActivity {
         hudBtnBack = findViewById(R.id.hud_btn_back);
         hudBtnReload = findViewById(R.id.hud_btn_reload);
         hudBtnSkipIntro = findViewById(R.id.hud_btn_skip_intro);
+        txtHudSkipIntro = findViewById(R.id.txt_hud_skip_intro);
+        hudBtnIntroSec = findViewById(R.id.hud_btn_intro_sec);
+        hudBtnSleep = findViewById(R.id.hud_btn_sleep);
+        hudBtnAudioBoost = findViewById(R.id.hud_btn_audio_boost);
         hudBtnPrevEp = findViewById(R.id.hud_btn_prev_ep);
         hudBtnSeekBack = findViewById(R.id.hud_btn_seek_back);
         hudBtnPlayPause = findViewById(R.id.hud_btn_play_pause);
@@ -427,6 +558,7 @@ public class PlayerActivity extends AppCompatActivity {
         btnNextEpCancel = findViewById(R.id.btn_next_ep_cancel);
 
         loadingView = findViewById(R.id.player_loading);
+        rebufferingView = findViewById(R.id.player_rebuffering);
         txtPlayerStatus = findViewById(R.id.txt_player_status);
         errorView = findViewById(R.id.player_error);
         txtPlayerError = findViewById(R.id.txt_player_error);
@@ -469,7 +601,9 @@ public class PlayerActivity extends AppCompatActivity {
         }
         synchronized (this) {
             if (nativeSegmentHttpClient == null) {
-                nativeSegmentHttpClient = repo.getHttpClient().newBuilder()
+                // Explicitly use uncached shared client so multi-MB .ts segments never thrash the HTML disk cache!
+                nativeSegmentHttpClient = repo.getSharedHttpClientNoCache().newBuilder()
+                        .cache(null)
                         .connectTimeout(8, TimeUnit.SECONDS)
                         .readTimeout(20, TimeUnit.SECONDS)
                         .writeTimeout(10, TimeUnit.SECONDS)
@@ -482,18 +616,39 @@ public class PlayerActivity extends AppCompatActivity {
         }
     }
 
+    private boolean isLowRamTvDevice() {
+        Object svc = getSystemService(Context.ACTIVITY_SERVICE);
+        if (svc instanceof ActivityManager) {
+            ActivityManager am = (ActivityManager) svc;
+            if (am.isLowRamDevice()) {
+                return true;
+            }
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            if (mi.totalMem > 0L && mi.totalMem <= 1_650_000_000L) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @OptIn(markerClass = UnstableApi.class)
     private void ensureExoPlayerInitialized() {
         if (exoPlayer != null) {
             return;
         }
+        boolean lowRam = isLowRamTvDevice();
         DefaultAllocator allocator = new DefaultAllocator(true, 64 * 1024);
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                 .setAllocator(allocator)
-                .setBufferDurationsMs(8000, 20000, 1500, 3000)
-                .setTargetBufferBytes(40 * 1024 * 1024)
+                .setBufferDurationsMs(
+                        lowRam ? 6_000 : 10_000,
+                        lowRam ? 15_000 : 24_000,
+                        1_500,
+                        lowRam ? 2_500 : 3_000)
+                .setTargetBufferBytes((lowRam ? 16 : 32) * 1024 * 1024)
                 .setPrioritizeTimeOverSizeThresholds(false)
-                .setBackBuffer(5000, false)
+                .setBackBuffer(lowRam ? 2_000 : 4_000, false)
                 .build();
         float reportedRefreshHz = 60.0f;
         DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
@@ -551,14 +706,19 @@ public class PlayerActivity extends AppCompatActivity {
                 renderedFirstFrameForLoad = true;
                 sawRealPlaybackSinceLoad = true;
                 sawAudioStartedSinceLoad = true;
+                midEpisodeRebufferStartMs = -1L;
                 cancelMountTimeout();
                 cancelNativeStartupTimeout();
                 if (loadingView != null && loadingView.getVisibility() == View.VISIBLE) {
                     loadingView.setVisibility(View.GONE);
                     syncWebViewFocusability();
                 }
+                if (rebufferingView != null) {
+                    rebufferingView.setVisibility(View.GONE);
+                }
                 applySurfaceFrameRateHint();
                 applyPlaybackSpeed(store.getPlaybackSpeed());
+                applyAudioBoost(store.getAudioBoostDb());
                 updateHudTelemetry();
                 handler.removeCallbacks(progressSaveTask);
                 handler.postDelayed(progressSaveTask, PROGRESS_SAVE_INTERVAL_MS);
@@ -569,10 +729,19 @@ public class PlayerActivity extends AppCompatActivity {
                     handler.postDelayed(prefetchNextEpTask, PREFETCH_NEXT_EP_DELAY_MS);
                     if (showedResumeToastForLoad && exoPlayer != null && exoPlayer.getCurrentPosition() > 5000L) {
                         showFeedback("Tiếp tục từ " + UiUtils.formatClockMs(exoPlayer.getCurrentPosition()));
-                    } else {
+                    } else if (hudOverlay == null || hudOverlay.getVisibility() != View.VISIBLE) {
                         showFeedback("Nhấn ▲/▼ để mở menu điều khiển");
                     }
                 }
+            }
+
+            @Override
+            public void onAudioSessionIdChanged(int audioSessionId) {
+                if (!nativePlaybackActive || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                releaseLoudnessEnhancer();
+                applyAudioBoost(store.getAudioBoostDb());
             }
 
             @Override
@@ -580,7 +749,33 @@ public class PlayerActivity extends AppCompatActivity {
                 if (!nativePlaybackActive || isFinishing() || isDestroyed()) {
                     return;
                 }
-                if (playbackState == Player.STATE_READY) {
+                if (playbackState == Player.STATE_BUFFERING) {
+                    if (renderedFirstFrameForLoad && rebufferingView != null) {
+                        rebufferingView.setVisibility(View.VISIBLE);
+                    }
+                    if (renderedFirstFrameForLoad && midEpisodeRebufferStartMs < 0L) {
+                        midEpisodeRebufferStartMs = SystemClock.elapsedRealtime();
+                    }
+                } else if (playbackState == Player.STATE_READY) {
+                    if (rebufferingView != null) {
+                        rebufferingView.setVisibility(View.GONE);
+                    }
+                    if (midEpisodeRebufferStartMs >= 0L) {
+                        long stallDur = SystemClock.elapsedRealtime() - midEpisodeRebufferStartMs;
+                        midEpisodeRebufferStartMs = -1L;
+                        if (stallDur >= 3500L && !userPausedManually
+                                && !stallWatchdog.isActive()
+                                && YanParser.isUltraHdServer(servers, activeServerType)
+                                && store.isAutoDowngradeOnLag()
+                                && !manualPin4k) {
+                            midEpisodeStallCount++;
+                            if (midEpisodeStallCount >= 3) {
+                                midEpisodeStallCount = 0;
+                                handleWatchdogDecision(PlaybackStallWatchdog.Decision.DOWNGRADE_REBUFFER_STALL, loadToken);
+                                return;
+                            }
+                        }
+                    }
                     applySurfaceFrameRateHint();
                     updateHudTelemetry();
                     if (renderedFirstFrameForLoad && loadingView != null && loadingView.getVisibility() == View.VISIBLE) {
@@ -589,10 +784,23 @@ public class PlayerActivity extends AppCompatActivity {
                     }
                     updateHudProgress();
                 } else if (playbackState == Player.STATE_ENDED) {
+                    if (rebufferingView != null) {
+                        rebufferingView.setVisibility(View.GONE);
+                    }
                     isPlayingState = false;
                     updatePlayPauseIcon();
                     updateHudProgress();
                     saveCurrentPlaybackProgress();
+                    if (currentEpIndex >= 0 && currentEpIndex < episodes.size()) {
+                        store.markEpisodeWatched(seriesUrl, episodes.get(currentEpIndex).slug);
+                    }
+                    if (sleepTimerModeIndex >= 0 && sleepTimerModeIndex < SLEEP_TIMER_MODES.length
+                            && SLEEP_TIMER_MODES[sleepTimerModeIndex] == -1) {
+                        sleepTimerModeIndex = 0;
+                        showFeedback("Đã dừng theo hẹn giờ hết tập");
+                        showHud();
+                        return;
+                    }
                     maybeShowNextEpCountdown();
                 }
             }
@@ -634,11 +842,15 @@ public class PlayerActivity extends AppCompatActivity {
                 final int errToken = loadToken;
                 if (error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
                         || error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED) {
-                    failoverToNextServer(errToken, "Codec không hỗ trợ");
+                    // Force 1080p fallback immediately if 4K codec init/decode fails on older TVs
+                    if (YanParser.isUltraHdServer(servers, activeServerType)) {
+                        downgradedTo1080pForEpisode = true;
+                    }
+                    failoverToNextServer(errToken, "Thiết bị không hỗ trợ codec này");
                     return;
                 }
                 if (!renderedFirstFrameForLoad) {
-                    switchToWebViewFallback(errToken, "native_err_" + error.errorCode);
+                    switchToWebViewFallback(errToken, "Khởi tạo trình phát mượt chưa thành công");
                     return;
                 }
                 if (stallWatchdog.isActive()
@@ -703,10 +915,7 @@ public class PlayerActivity extends AppCompatActivity {
 
     @OptIn(markerClass = UnstableApi.class)
     private void applySurfaceFrameRateHint() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R
-                || exoPlayer == null
-                || playerSurface == null
-                || !nativePlaybackActive) {
+        if (exoPlayer == null || playerSurface == null || !nativePlaybackActive) {
             return;
         }
         Format vf = exoPlayer.getVideoFormat();
@@ -714,14 +923,103 @@ public class PlayerActivity extends AppCompatActivity {
         if (fps <= 0f || Math.abs(fps - lastAppliedSurfaceFrameRate) < 0.1f) {
             return;
         }
-        Surface s = playerSurface.getHolder().getSurface();
-        if (s != null && s.isValid()) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Surface s = playerSurface.getHolder().getSurface();
+            if (s != null && s.isValid()) {
+                try {
+                    s.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                    lastAppliedSurfaceFrameRate = fps;
+                } catch (Throwable ignored) {
+                }
+            }
+        } else if (displayManager != null) {
             try {
-                s.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
-                lastAppliedSurfaceFrameRate = fps;
+                Display display = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+                if (display != null) {
+                    Display.Mode current = display.getMode();
+                    Display.Mode best = null;
+                    float bestDiff = Float.MAX_VALUE;
+                    for (Display.Mode m : display.getSupportedModes()) {
+                        if (m.getPhysicalWidth() != current.getPhysicalWidth()
+                                || m.getPhysicalHeight() != current.getPhysicalHeight()) {
+                            continue;
+                        }
+                        float rate = m.getRefreshRate();
+                        float ratio = rate / fps;
+                        float intRatio = Math.round(ratio);
+                        if (intRatio >= 1f && intRatio <= 3f) {
+                            float diff = Math.abs(rate - (fps * intRatio));
+                            if (diff < 0.25f && diff < bestDiff) {
+                                bestDiff = diff;
+                                best = m;
+                            }
+                        }
+                    }
+                    if (best != null && best.getModeId() != current.getModeId()) {
+                        WindowManager.LayoutParams lp = getWindow().getAttributes();
+                        lp.preferredDisplayModeId = best.getModeId();
+                        getWindow().setAttributes(lp);
+                        lastAppliedSurfaceFrameRate = fps;
+                    }
+                }
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    private void resetSurfaceFrameRateHint() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && playerSurface != null) {
+            Surface s = playerSurface.getHolder().getSurface();
+            if (s != null && s.isValid()) {
+                try {
+                    s.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        lastAppliedSurfaceFrameRate = 0f;
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    private void applyAudioBoost(int db) {
+        if (exoPlayer == null) return;
+        int sessionId = exoPlayer.getAudioSessionId();
+        if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) {
+            return;
+        }
+        if (db <= 0) {
+            if (loudnessEnhancer != null) {
+                try {
+                    loudnessEnhancer.setEnabled(false);
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
+        try {
+            if (loudnessEnhancer != null && loudnessEnhancerSessionId != sessionId) {
+                releaseLoudnessEnhancer();
+            }
+            if (loudnessEnhancer == null) {
+                loudnessEnhancer = new LoudnessEnhancer(sessionId);
+                loudnessEnhancerSessionId = sessionId;
+            }
+            loudnessEnhancer.setTargetGain(db * 100); // mB (1 dB = 100 mB)
+            loudnessEnhancer.setEnabled(true);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    private void releaseLoudnessEnhancer() {
+        if (loudnessEnhancer != null) {
+            try {
+                loudnessEnhancer.release();
+            } catch (Throwable ignored) {
+            }
+            loudnessEnhancer = null;
+        }
+        loudnessEnhancerSessionId = C.AUDIO_SESSION_ID_UNSET;
     }
 
     private void applyNativeVideoSurfaceLayout(boolean active) {
@@ -892,10 +1190,17 @@ public class PlayerActivity extends AppCompatActivity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request != null ? request.getUrl() : null;
-                String host = uri != null && uri.getHost() != null
+                if (request == null || uri == null || request.isForMainFrame()) {
+                    return true;
+                }
+                if (!PlayerHostPolicy.isHttpOrHttpsUrl(uri.toString())) {
+                    return true;
+                }
+                String host = uri.getHost() != null
                         ? uri.getHost().toLowerCase(Locale.ROOT)
                         : "";
-                return !PlayerHostPolicy.isAllowedNavigationHost(host, currentIframeHost);
+                return !PlayerHostPolicy.isAllowedNavigationHost(
+                        host, currentIframeHost, PlayerHostPolicy.extractHost(YanParser.getBaseUrl()));
             }
 
             @Override
@@ -955,10 +1260,24 @@ public class PlayerActivity extends AppCompatActivity {
 
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-                if (!isFinishing() && !isDestroyed()) {
-                    recreateWebView();
-                    showError("Trình phát bị quá tải bộ nhớ. Nhấn Thử lại hoặc Đổi Server để phát tiếp.");
+                if (isFinishing() || isDestroyed()) {
+                    return true;
                 }
+                if (view != webView) {
+                    return true;
+                }
+                if (nativePlaybackActive) {
+                    // Mark JS fragment resolver dead immediately so proxy threads don't stall 6.5s
+                    // waiting on the lost window.__yanhhFrags. Destroy (do not eagerly recreate)
+                    // the WebView under LMK pressure; fallback/next-episode paths recreate it lazily.
+                    webViewRendererLostDuringNative = true;
+                    failAllPendingResolves();
+                    destroyWebView();
+                    return true;
+                }
+                failAllPendingResolves();
+                recreateWebView();
+                showError("Trình phát web tạm quá tải bộ nhớ. Nhấn Thử lại hoặc Đổi Server để tiếp tục.");
                 return true;
             }
         });
@@ -1087,6 +1406,7 @@ public class PlayerActivity extends AppCompatActivity {
         if (webView != null) {
             try {
                 webView.removeJavascriptInterface("YanPlayerBridge");
+                webView.setWebViewClient(null);
                 webView.setWebChromeClient(null);
                 webView.stopLoading();
                 webView.loadUrl("about:blank");
@@ -1103,8 +1423,8 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void recreateWebView() {
-        ImageLoader.clearMemoryCache();
-        YanRepository.trimMemoryCache();
+        ImageLoader.trimToHalf();
+        YanRepository.trimHtmlMemoryCacheOnly();
         destroyWebView();
         if (playerRoot == null) {
             return;
@@ -1263,7 +1583,9 @@ public class PlayerActivity extends AppCompatActivity {
         if (!sawRealPlaybackSinceLoad && !userPausedManually) {
             scheduleAutoPlayNudge(token);
         }
-        showFeedback("Nhấn ▲/▼ để mở menu điều khiển");
+        if (hudOverlay == null || hudOverlay.getVisibility() != View.VISIBLE) {
+            showFeedback("Nhấn ▲/▼ để mở menu điều khiển");
+        }
     }
 
     private void scheduleAutoPlayNudge(int token) {
@@ -1339,10 +1661,28 @@ public class PlayerActivity extends AppCompatActivity {
     private final class PlayerJsBridge {
         @JavascriptInterface
         public void onPlayerEvent(int token, String event, boolean paused, boolean muted) {
+            onPlayerEventWithProgress(token, event, paused, muted, 0d, 0d);
+        }
+
+        @JavascriptInterface
+        public void onPlayerEventWithProgress(int token, String event, boolean paused, boolean muted, double curSec, double durSec) {
             if (event == null || isFinishing() || isDestroyed()) {
                 return;
             }
-            handler.post(() -> handlePlayerBridgeEvent(token, event, paused, muted));
+            handler.post(() -> {
+                if ("progress".equals(event)) {
+                    if (token == loadToken && !nativePlaybackActive
+                            && Double.isFinite(curSec) && Double.isFinite(durSec)
+                            && curSec >= 3d
+                            && currentEpIndex >= 0 && currentEpIndex < episodes.size()) {
+                        long posMs = Math.round(curSec * 1000d);
+                        long durMs = durSec > 0d ? Math.round(durSec * 1000d) : 0L;
+                        store.updateHistoryProgress(seriesUrl, episodes.get(currentEpIndex).slug, posMs, durMs);
+                    }
+                    return;
+                }
+                handlePlayerBridgeEvent(token, event, paused, muted);
+            });
         }
 
         @JavascriptInterface
@@ -1393,16 +1733,17 @@ public class PlayerActivity extends AppCompatActivity {
                 return cached;
             }
         }
-        if (webView == null) {
+        if (webView == null || webViewRendererLostDuringNative) {
             return null;
         }
         final int reqId = fragResolveCounter.incrementAndGet();
         final PendingFragResolve pending = new PendingFragResolve(sessionToken, expectedLoadToken);
         pendingFragResolves.put(reqId, pending);
-        handler.post(() -> {
+        boolean posted = handler.post(() -> {
             if (expectedLoadToken != loadToken
                     || sessionToken != activeProxySessionToken
                     || webView == null
+                    || webViewRendererLostDuringNative
                     || isFinishing()
                     || isDestroyed()) {
                 PendingFragResolve removed = pendingFragResolves.remove(reqId);
@@ -1417,6 +1758,10 @@ public class PlayerActivity extends AppCompatActivity {
                             + reqId + ",index:" + segmentIndex + "}},'*');}})()",
                     null);
         });
+        if (!posted) {
+            pendingFragResolves.remove(reqId);
+            return null;
+        }
         try {
             pending.latch.await(6500L, TimeUnit.MILLISECONDS);
         } catch (InterruptedException ignored) {
@@ -1444,9 +1789,13 @@ public class PlayerActivity extends AppCompatActivity {
             JSONObject obj = new JSONObject(manifestJson);
             int targetDuration = Math.max(1, obj.optInt("targetduration", 10));
             double totalDuration = obj.optDouble("totalduration", 0d);
+            if (!Double.isFinite(totalDuration) || totalDuration < 0d) {
+                totalDuration = 0d;
+            }
             int startTimeSec = Math.max(0, obj.optInt("starttime", 0));
             JSONArray fragsArr = obj.optJSONArray("fragments");
             if (fragsArr == null || fragsArr.length() == 0) {
+                switchToWebViewFallback(token, "Không đọc được danh sách đoạn video");
                 return;
             }
             List<LocalHlsProxyServer.SegmentSpec> specs = new ArrayList<>(fragsArr.length());
@@ -1457,9 +1806,21 @@ public class PlayerActivity extends AppCompatActivity {
                 }
                 double dur = fObj.optDouble("d", 10.0d);
                 String fallbackUrl = fObj.optString("u", "");
-                specs.add(new LocalHlsProxyServer.SegmentSpec(specs.size(), dur > 0d ? dur : 10.0d, fallbackUrl));
+                String keyMethod = fObj.optString("km", "");
+                String keyUri = fObj.optString("ku", "");
+                String keyIvHex = fObj.optString("kiv", "");
+                boolean disc = fObj.optBoolean("disc", false);
+                specs.add(new LocalHlsProxyServer.SegmentSpec(
+                        specs.size(),
+                        (Double.isFinite(dur) && dur > 0d) ? dur : 10.0d,
+                        fallbackUrl,
+                        keyMethod,
+                        keyUri,
+                        keyIvHex,
+                        disc));
             }
             if (specs.isEmpty()) {
+                switchToWebViewFallback(token, "Không đọc được danh sách đoạn video");
                 return;
             }
             if (localHlsProxy == null) {
@@ -1469,10 +1830,19 @@ public class PlayerActivity extends AppCompatActivity {
                 localHlsProxy.start();
             }
 
-            final int sessionToken = proxySessionCounter.incrementAndGet();
+            final int sessionToken = LocalHlsProxyServer.generateSessionToken();
             activeProxySessionToken = sessionToken;
             resolvedSegmentUrlCache.clear();
             failAllPendingResolves();
+
+            String originHdr = null;
+            try {
+                Uri parsedIframe = Uri.parse(currentIframeUrl);
+                if (parsedIframe.getScheme() != null && parsedIframe.getHost() != null) {
+                    originHdr = parsedIframe.getScheme() + "://" + parsedIframe.getHost();
+                }
+            } catch (Throwable ignored) {
+            }
 
             LocalHlsProxyServer.ManifestSession session = new LocalHlsProxyServer.ManifestSession(
                     sessionToken,
@@ -1481,20 +1851,22 @@ public class PlayerActivity extends AppCompatActivity {
                     (sessTok, segIdx, forceRefresh) -> resolveSegmentUrlBlocking(token, sessTok, segIdx, forceRefresh),
                     (sessTok, segIdx, reason) -> handler.post(() -> {
                         if (token == loadToken && sessTok == activeProxySessionToken && nativePlaybackActive) {
-                            switchToWebViewFallback(token, "proxy_" + reason);
+                            switchToWebViewFallback(token, "Đang dùng trình phát dự phòng");
                         }
                     }),
                     currentIframeUrl,
-                    null,
+                    originHdr,
                     PLAYER_WEBVIEW_USER_AGENT
             );
             localHlsProxy.setActiveSession(session);
             String playlistUrl = localHlsProxy.getPlaylistUrl(sessionToken);
             if (playlistUrl == null || playlistUrl.isEmpty()) {
+                switchToWebViewFallback(token, "Không khởi tạo được bộ phát nội bộ");
                 return;
             }
 
             nativePlaybackActive = true;
+            webViewRendererLostDuringNative = false;
             renderedFirstFrameForLoad = false;
             sawRealPlaybackSinceLoad = false;
             sawAudioStartedSinceLoad = false;
@@ -1509,14 +1881,14 @@ public class PlayerActivity extends AppCompatActivity {
 
             applyNativeVideoSurfaceLayout(true);
             if (txtPlayerStatus != null && loadingView != null && loadingView.getVisibility() == View.VISIBLE) {
-                txtPlayerStatus.setText("Đang đệm " + activeServerLabel + "...");
+                txtPlayerStatus.setText(getString(R.string.player_buffering_server, activeServerLabel));
             }
 
             ensureExoPlayerInitialized();
             DefaultHttpDataSource.Factory dsFactory = new DefaultHttpDataSource.Factory()
                     .setConnectTimeoutMs(8000)
                     .setReadTimeoutMs(20000)
-                    .setAllowCrossProtocolRedirects(true)
+                    .setAllowCrossProtocolRedirects(false)
                     .setUserAgent(PLAYER_WEBVIEW_USER_AGENT);
             MediaItem mediaItem = new MediaItem.Builder()
                     .setUri(playlistUrl)
@@ -1557,9 +1929,9 @@ public class PlayerActivity extends AppCompatActivity {
             scheduleNativeStartupTimeout(token);
             startStallWatchdogIfEligible(token);
         } catch (Throwable t) {
-            if (nativePlaybackActive) {
-                switchToWebViewFallback(token, "native_setup_err");
-            }
+            // The JS bridge already halted hls.js and hid the iframe DOM before posting the manifest,
+            // so any failure here must recover via WebView fallback.
+            switchToWebViewFallback(token, "Không thể mở chế độ mượt");
         }
     }
 
@@ -1579,7 +1951,7 @@ public class PlayerActivity extends AppCompatActivity {
             loadingView.setVisibility(View.VISIBLE);
         }
         if (txtPlayerStatus != null) {
-            txtPlayerStatus.setText("Đang chuyển chế độ WebView (" + reason + ")...");
+            txtPlayerStatus.setText(getString(R.string.player_fallback_compat, reason));
         }
         syncWebViewFocusability();
         if (webView == null) {
@@ -1599,19 +1971,24 @@ public class PlayerActivity extends AppCompatActivity {
         resolvedSegmentUrlCache.clear();
         failAllPendingResolves();
         nativePlaybackActive = false;
+        webViewRendererLostDuringNative = false;
         renderedFirstFrameForLoad = false;
+        midEpisodeStallCount = 0;
+        midEpisodeRebufferStartMs = -1L;
+        if (rebufferingView != null) {
+            rebufferingView.setVisibility(View.GONE);
+        }
         if (resetFallbackFlag) {
             forceWebViewFallbackForLoad = false;
         }
         currentVideoSize = VideoSize.UNKNOWN;
-        lastAppliedSurfaceFrameRate = 0f;
+        resetSurfaceFrameRateHint();
         cancelNativeStartupTimeout();
         handler.removeCallbacks(hudProgressUpdateTask);
         handler.removeCallbacks(progressSaveTask);
         handler.removeCallbacks(commitPendingSeekTask);
         handler.removeCallbacks(prefetchNextEpTask);
-        pendingSeekBaseMs = -1L;
-        pendingSeekDeltaMs = 0L;
+        seekCoalescer.reset();
         hideNextEpCountdown();
         if (exoPlayer != null) {
             try {
@@ -1692,6 +2069,18 @@ public class PlayerActivity extends AppCompatActivity {
             if (stallWatchdog.isActive() && watchdogLoadToken == token) {
                 stallWatchdog.setUserPaused(true, SystemClock.elapsedRealtime());
             }
+            if ("ended".equals(event)) {
+                if (currentEpIndex >= 0 && currentEpIndex < episodes.size()) {
+                    store.markEpisodeWatched(seriesUrl, episodes.get(currentEpIndex).slug);
+                }
+                if (sleepTimerModeIndex >= 0 && sleepTimerModeIndex < SLEEP_TIMER_MODES.length
+                        && SLEEP_TIMER_MODES[sleepTimerModeIndex] == -1) {
+                    sleepTimerModeIndex = 0;
+                    showFeedback("Đã dừng theo hẹn giờ hết tập");
+                } else {
+                    maybeShowNextEpCountdown();
+                }
+            }
         } else if ("waiting".equals(event)) {
             if (stallWatchdog.isActive() && watchdogLoadToken == token && sawRealPlaybackSinceLoad) {
                 PlaybackStallWatchdog.Decision decision =
@@ -1749,9 +2138,13 @@ public class PlayerActivity extends AppCompatActivity {
             return;
         }
         watchdogLoadToken = token;
-        boolean initialAudio = isPlaybackConfirmedForWatchdog(token) && queryCurrentMediaAudioActive(null);
+        boolean initialAudio = nativePlaybackActive
+                ? (isPlaybackConfirmedForWatchdog(token) && exoPlayer != null && exoPlayer.isPlaying())
+                : (isPlaybackConfirmedForWatchdog(token) && queryCurrentMediaAudioActive(null));
         stallWatchdog.start(SystemClock.elapsedRealtime(), initialAudio);
-        registerAudioWatchdogCallbacks();
+        if (!nativePlaybackActive) {
+            registerAudioWatchdogCallbacks();
+        }
         handler.postDelayed(watchdogPollTask, WATCHDOG_POLL_INTERVAL_MS);
     }
 
@@ -1780,6 +2173,9 @@ public class PlayerActivity extends AppCompatActivity {
                         return;
                     }
                     final int token = loadToken;
+                    if (nativePlaybackActive) {
+                        return;
+                    }
                     boolean active = queryCurrentMediaAudioActive(configs);
                     if (active && !currentIframeUrl.isEmpty() && (playerReadySignaled || pageFinishedForCurrentLoad)) {
                         handleMediaAudioActiveDetected(token);
@@ -1891,12 +2287,34 @@ public class PlayerActivity extends AppCompatActivity {
         handler.removeCallbacks(hideDowngradeBannerTask);
         txtAutoDowngradeBanner.setText(message);
         txtAutoDowngradeBanner.setVisibility(View.VISIBLE);
+        updateTransientBannerMargins();
         handler.postDelayed(hideDowngradeBannerTask, DOWNGRADE_BANNER_DURATION_MS);
+    }
+
+    private void updateTransientBannerMargins() {
+        boolean hudVisible = hudOverlay != null && hudOverlay.getVisibility() == View.VISIBLE;
+        boolean feedbackVisible = txtSeekFeedback != null && txtSeekFeedback.getVisibility() == View.VISIBLE;
+        if (txtSeekFeedback != null && txtSeekFeedback.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) txtSeekFeedback.getLayoutParams();
+            int targetTop = UiUtils.dp(this, hudVisible ? 92 : 34);
+            if (lp.topMargin != targetTop) {
+                lp.topMargin = targetTop;
+                txtSeekFeedback.setLayoutParams(lp);
+            }
+        }
+        if (txtAutoDowngradeBanner != null && txtAutoDowngradeBanner.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) txtAutoDowngradeBanner.getLayoutParams();
+            int targetTop = UiUtils.dp(this, (hudVisible && feedbackVisible) ? 148 : 92);
+            if (lp.topMargin != targetTop) {
+                lp.topMargin = targetTop;
+                txtAutoDowngradeBanner.setLayoutParams(lp);
+            }
+        }
     }
 
     private void setupHud() {
         rvHudDrawer.setLayoutManager(new LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false));
-        drawerAdapter = new PillAdapter((item, pos) -> {
+        drawerAdapter = new PillAdapter((pos, item) -> {
             resetHudTimer();
             if (drawerShowingEpisodes) {
                 if (pos >= 0 && pos < episodes.size()) {
@@ -1924,6 +2342,9 @@ public class PlayerActivity extends AppCompatActivity {
             }
         });
         rvHudDrawer.setAdapter(drawerAdapter);
+        if (rvHudDrawer.getItemAnimator() instanceof androidx.recyclerview.widget.SimpleItemAnimator) {
+            ((androidx.recyclerview.widget.SimpleItemAnimator) rvHudDrawer.getItemAnimator()).setSupportsChangeAnimations(false);
+        }
         updateHudAutoSmoothButton();
         updateHudAutoNextButton();
         updateHudSpeedAndFit();
@@ -1957,6 +2378,31 @@ public class PlayerActivity extends AppCompatActivity {
         }
 
         hudBtnBack.setOnClickListener(v -> finish());
+        if (hudBtnIntroSec != null) {
+            hudBtnIntroSec.setOnClickListener(v -> {
+                resetHudTimer();
+                int nextSec = store.cycleIntroSkipSeconds(seriesUrl);
+                updateHudSpeedAndFit();
+                updateDrawerUtilityButtons();
+                showFeedback("Đã đặt bỏ Intro cho phim này: +" + nextSec + " giây");
+            });
+        }
+        if (hudBtnSleep != null) {
+            hudBtnSleep.setOnClickListener(v -> {
+                resetHudTimer();
+                cycleSleepTimer();
+            });
+        }
+        if (hudBtnAudioBoost != null) {
+            hudBtnAudioBoost.setOnClickListener(v -> {
+                resetHudTimer();
+                int db = store.cycleAudioBoostDb();
+                applyAudioBoost(db);
+                updateDrawerUtilityButtons();
+                updateHudTelemetry();
+                showFeedback(WatchStore.formatAudioBoostLabel(db));
+            });
+        }
         if (hudBtnSkipIntro != null) {
             hudBtnSkipIntro.setOnClickListener(v -> {
                 resetHudTimer();
@@ -2043,6 +2489,7 @@ public class PlayerActivity extends AppCompatActivity {
         View[] focusables = {
                 hudBtnBack, hudBtnSkipIntro, hudBtnReload, hudBtnPrevEp, hudBtnSeekBack, hudBtnPlayPause,
                 hudBtnSeekFwd, hudBtnNextEp, hudBtnSpeed, hudBtnFit, hudBtnEpisodes, hudBtnServers,
+                hudBtnIntroSec, hudBtnSleep, hudBtnAudioBoost,
                 hudBtnAutoNext, hudBtnAutoSmooth, btnNextEpNow, btnNextEpCancel,
                 btnRetry, btnSwitchServerErr, btnBackErr
         };
@@ -2099,14 +2546,20 @@ public class PlayerActivity extends AppCompatActivity {
         txtPlayerError.setText("");
         syncWebViewFocusability();
         if (resetFailed) {
-            txtPlayerStatus.setText("Đang tải " + ep.title + "...");
+            txtPlayerStatus.setText(getString(R.string.player_loading_ep, ep.title));
         } else if (overrideServerType != null && !overrideServerType.isEmpty()) {
-            txtPlayerStatus.setText("Đang chuyển nguồn phát...");
+            txtPlayerStatus.setText(R.string.player_switching_server);
         }
-        hudTitle.setText((seriesTitle != null ? seriesTitle : "YanHH3D") + "  •  " + ep.title);
+        hudTitle.setText(getString(
+                R.string.player_hud_title_format,
+                seriesTitle != null ? seriesTitle : getString(R.string.app_name),
+                ep.title));
 
         boolean effectivePrefer4k = store.isPrefer4k() && !downgradedTo1080pForEpisode;
-        repo.resolveEpisodeEmbed(
+        if (activeResolveHandle != null) {
+            activeResolveHandle.cancel();
+        }
+        activeResolveHandle = repo.resolveEpisodeEmbed(
                 epPostId,
                 ep.slug,
                 ep.url,
@@ -2137,9 +2590,12 @@ public class PlayerActivity extends AppCompatActivity {
                                 ? u.getHost().toLowerCase(Locale.ROOT)
                                 : PlayerHostPolicy.extractHost(result.iframeUrl);
 
-                        txtPlayerStatus.setText("Đang kết nối " + activeServerLabel + "...");
-                        hudSubtitle.setText("Nguồn: " + activeServerLabel
-                                + "   •   Tập " + (currentEpIndex + 1) + "/" + episodes.size());
+                        txtPlayerStatus.setText(getString(R.string.player_connecting_server, activeServerLabel));
+                        hudSubtitle.setText(getString(
+                                R.string.player_hud_subtitle_format,
+                                activeServerLabel,
+                                currentEpIndex + 1,
+                                episodes.size()));
 
                         store.saveHistory(new WatchHistoryItem(
                                 epPostId,
@@ -2183,14 +2639,18 @@ public class PlayerActivity extends AppCompatActivity {
         }
         String failedLabel = activeServerLabel.isEmpty() ? activeServerType : activeServerLabel;
         capturePositionForSameEpisodeSwitch();
-        txtPlayerStatus.setText("Nguồn " + failedLabel + " lỗi (" + reason + "), đang chuyển nguồn khác...");
+        txtPlayerStatus.setText(getString(R.string.player_server_failed_switching, failedLabel, reason));
         loadCurrentEpisode(null, false);
     }
 
     private void loadIframeInWebView(String iframeSrc, int token) {
+        if (!PlayerHostPolicy.isHttpOrHttpsUrl(iframeSrc)) {
+            failoverToNextServer(token, "URL nhúng không hợp lệ");
+            return;
+        }
         scheduleMountTimeout(token, MAX_MOUNT_TIMEOUT_MS);
         registerAudioWatchdogCallbacks();
-        String safeSrc = iframeSrc.replace("\"", "&quot;");
+        String safeSrc = PlayerHostPolicy.escapeHtmlAttr(iframeSrc);
         boolean allowNativeHook = !forceWebViewFallbackForLoad
                 && PlayerHostPolicy.isAutoplayEmbedHost(currentIframeHost);
         String iframeName = allowNativeHook ? "yanhhNative" : "yanhhWebView";
@@ -2209,10 +2669,10 @@ public class PlayerActivity extends AppCompatActivity {
                 + "if(e.data.__yanhhFragResolved){var r=e.data.__yanhhFragResolved;"
                 + "try{window.YanPlayerBridge.onFragResolved("
                 + token + ",Number(r.id||0),Number(r.index||0),String(r.url||''),String(r.err||''));}catch(_){}return;}"
-                + "if(e.data.__yanhhEvt){try{window.YanPlayerBridge.onPlayerEvent("
-                + token + ",String(e.data.__yanhhEvt),!!e.data.paused,!!e.data.muted);}catch(_){}}"
+                + "if(e.data.__yanhhEvt){try{window.YanPlayerBridge.onPlayerEventWithProgress("
+                + token + ",String(e.data.__yanhhEvt),!!e.data.paused,!!e.data.muted,Number(e.data.t||0),Number(e.data.d||0));}catch(_){}}"
                 + "});})();</script></body></html>";
-        webView.loadDataWithBaseURL(YanParser.BASE_URL + "/", html, "text/html", "utf-8", null);
+        webView.loadDataWithBaseURL(YanParser.getBaseUrl() + "/", html, "text/html", "utf-8", null);
     }
 
     private void playPreviousEpisode() {
@@ -2272,7 +2732,10 @@ public class PlayerActivity extends AppCompatActivity {
 
     private void updateNextEpCountdownText() {
         if (txtNextEpCountdown != null) {
-            txtNextEpCountdown.setText("Tự phát sau " + nextEpCountdownRemaining + " giây...");
+            txtNextEpCountdown.setText(getResources().getQuantityString(
+                    R.plurals.player_next_ep_countdown,
+                    nextEpCountdownRemaining,
+                    nextEpCountdownRemaining));
         }
     }
 
@@ -2308,6 +2771,59 @@ public class PlayerActivity extends AppCompatActivity {
         }
         if (hudBtnSkipIntro != null) {
             hudBtnSkipIntro.setVisibility(nativePlaybackActive ? View.VISIBLE : View.GONE);
+            if (txtHudSkipIntro != null) {
+                txtHudSkipIntro.setText(getString(R.string.player_skip_intro_fmt, store.getIntroSkipSeconds(seriesUrl)));
+            }
+        }
+        updateDrawerUtilityButtons();
+    }
+
+    private void cycleSleepTimer() {
+        sleepTimerModeIndex = (sleepTimerModeIndex + 1) % SLEEP_TIMER_MODES.length;
+        int mode = SLEEP_TIMER_MODES[sleepTimerModeIndex];
+        handler.removeCallbacks(sleepTimerCheckTask);
+        if (mode > 0) {
+            sleepTimerEndElapsedMs = SystemClock.elapsedRealtime() + (mode * 60_000L);
+            handler.postDelayed(sleepTimerCheckTask, 15_000L);
+            showFeedback("Hẹn tắt sau " + mode + " phút");
+        } else if (mode == -1) {
+            sleepTimerEndElapsedMs = -1L;
+            showFeedback("Hẹn tắt khi hết tập hiện tại");
+        } else {
+            sleepTimerEndElapsedMs = -1L;
+            showFeedback("Đã tắt hẹn giờ ngủ");
+        }
+        updateDrawerUtilityButtons();
+        updateHudTelemetry();
+    }
+
+    private String getSleepTimerLabel() {
+        int mode = SLEEP_TIMER_MODES[sleepTimerModeIndex];
+        if (mode == -1) return getString(R.string.player_sleep_end_ep);
+        if (mode <= 0) return getString(R.string.player_sleep_off);
+        if (sleepTimerEndElapsedMs > 0L) {
+            long remMin = Math.max(1L, (sleepTimerEndElapsedMs - SystemClock.elapsedRealtime() + 59_999L) / 60_000L);
+            return getString(R.string.player_sleep_min_fmt, remMin);
+        }
+        return getString(R.string.player_sleep_min_fmt, mode);
+    }
+
+    private void updateDrawerUtilityButtons() {
+        if (hudBtnIntroSec != null) {
+            hudBtnIntroSec.setText(getString(R.string.player_intro_sec_fmt, store.getIntroSkipSeconds(seriesUrl)));
+        }
+        if (hudBtnSleep != null) {
+            hudBtnSleep.setText(getSleepTimerLabel());
+            hudBtnSleep.setTextColor(getResources().getColor(
+                    SLEEP_TIMER_MODES[sleepTimerModeIndex] != 0 ? R.color.accent_gold : R.color.text_primary,
+                    getTheme()));
+        }
+        if (hudBtnAudioBoost != null) {
+            int db = store.getAudioBoostDb();
+            hudBtnAudioBoost.setText(WatchStore.formatAudioBoostLabel(db));
+            hudBtnAudioBoost.setTextColor(getResources().getColor(
+                    db > 0 ? R.color.accent_gold : R.color.text_primary,
+                    getTheme()));
         }
     }
 
@@ -2322,7 +2838,7 @@ public class PlayerActivity extends AppCompatActivity {
         if (txtHudTelemetry == null) return;
         if (!nativePlaybackActive || exoPlayer == null) {
             txtHudTelemetry.setVisibility(View.VISIBLE);
-            txtHudTelemetry.setText("WebView");
+            txtHudTelemetry.setText(R.string.player_compat_badge);
             return;
         }
         Format vf = exoPlayer.getVideoFormat();
@@ -2337,6 +2853,23 @@ public class PlayerActivity extends AppCompatActivity {
         if (fps >= 10f) {
             sb.append(" • ").append(Math.round(fps)).append("fps");
         }
+        long dur = exoPlayer.getDuration();
+        long pos = Math.max(0L, exoPlayer.getCurrentPosition());
+        long buf = Math.max(pos, exoPlayer.getBufferedPosition());
+        if (buf > pos + 500L) {
+            sb.append(" • Đệm ").append((buf - pos) / 1000L).append("s");
+        }
+        if (dur > 0L && dur != C.TIME_UNSET && !isPlayingState) {
+            String rem = UiUtils.formatRemainingMs(pos, dur);
+            if (!rem.isEmpty()) sb.append(" • ").append(rem);
+        }
+        int boostDb = store.getAudioBoostDb();
+        if (boostDb > 0) {
+            sb.append(" • +").append(boostDb).append("dB");
+        }
+        if (SLEEP_TIMER_MODES[sleepTimerModeIndex] != 0) {
+            sb.append(" • ").append(SLEEP_TIMER_MODES[sleepTimerModeIndex] == -1 ? "Hết tập" : (SLEEP_TIMER_MODES[sleepTimerModeIndex] + "p"));
+        }
         txtHudTelemetry.setVisibility(View.VISIBLE);
         txtHudTelemetry.setText(sb.toString());
     }
@@ -2346,15 +2879,16 @@ public class PlayerActivity extends AppCompatActivity {
             showFeedback("Chỉ hỗ trợ ở trình phát mượt");
             return;
         }
+        int skipSec = store.getIntroSkipSeconds(seriesUrl);
         long dur = exoPlayer.getDuration();
         long cur = Math.max(0L, exoPlayer.getCurrentPosition());
-        long target = cur + SKIP_INTRO_MS;
+        long target = cur + (skipSec * 1000L);
         if (dur > 0L && dur != C.TIME_UNSET) {
             target = Math.min(target, Math.max(0L, dur - 2000L));
         }
         exoPlayer.seekTo(target);
         updateHudProgress();
-        showFeedback("Đã bỏ qua Intro (+85s) → " + UiUtils.formatClockMs(target));
+        showFeedback("Đã bỏ qua Intro (+" + skipSec + "s) → " + UiUtils.formatClockMs(target));
     }
 
     private void updateHudAutoSmoothButton() {
@@ -2396,17 +2930,29 @@ public class PlayerActivity extends AppCompatActivity {
                 updateHudAutoNextButton();
             }
         }
+        if (hudBtnIntroSec != null) {
+            hudBtnIntroSec.setVisibility(showEpisodes ? View.GONE : View.VISIBLE);
+        }
+        if (hudBtnSleep != null) {
+            hudBtnSleep.setVisibility(showEpisodes ? View.GONE : View.VISIBLE);
+        }
+        if (hudBtnAudioBoost != null) {
+            hudBtnAudioBoost.setVisibility(showEpisodes ? View.GONE : View.VISIBLE);
+        }
+        if (!showEpisodes) {
+            updateDrawerUtilityButtons();
+        }
         List<PillAdapter.PillItem> items = new ArrayList<>();
         int selected = 0;
         if (showEpisodes) {
-            hudDrawerTitle.setText("Chọn nhanh tập phim:");
+            hudDrawerTitle.setText(R.string.player_pick_ep_title);
             for (int i = 0; i < episodes.size(); i++) {
                 EpisodeItem ep = episodes.get(i);
                 items.add(new PillAdapter.PillItem(ep.slug, ep.title));
             }
             selected = currentEpIndex;
         } else {
-            hudDrawerTitle.setText("Chọn chất lượng & thuyết minh:");
+            hudDrawerTitle.setText(R.string.player_pick_server_title);
             for (int i = 0; i < servers.size(); i++) {
                 ServerOption s = servers.get(i);
                 items.add(new PillAdapter.PillItem(s.type, s.label));
@@ -2448,6 +2994,7 @@ public class PlayerActivity extends AppCompatActivity {
     private void showHud() {
         hudOverlay.setVisibility(View.VISIBLE);
         hudDrawer.setVisibility(View.GONE);
+        updateTransientBannerMargins();
         syncWebViewFocusability();
         updateHudSpeedAndFit();
         updateHudTelemetry();
@@ -2466,6 +3013,7 @@ public class PlayerActivity extends AppCompatActivity {
         handler.removeCallbacks(hudProgressUpdateTask);
         hudOverlay.setVisibility(View.GONE);
         hudDrawer.setVisibility(View.GONE);
+        updateTransientBannerMargins();
         txtPlayerError.setText("");
     }
 
@@ -2474,6 +3022,7 @@ public class PlayerActivity extends AppCompatActivity {
         handler.removeCallbacks(hudProgressUpdateTask);
         hudOverlay.setVisibility(View.GONE);
         hudDrawer.setVisibility(View.GONE);
+        updateTransientBannerMargins();
         if (currentIframeUrl.isEmpty() && loadingView.getVisibility() != View.VISIBLE && !txtPlayerError.getText().toString().isEmpty()) {
             errorView.setVisibility(View.VISIBLE);
             syncWebViewFocusability();
@@ -2506,24 +3055,16 @@ public class PlayerActivity extends AppCompatActivity {
         hudProgressRow.setVisibility(View.VISIBLE);
         hudProgressBar.setProgress(prog);
         hudProgressBar.setSecondaryProgress(secProg);
-        txtHudTimePos.setText(formatClockMs(posMs));
-        txtHudTimeDur.setText(formatClockMs(durMs));
-    }
-
-    private static String formatClockMs(long ms) {
-        long totalSec = Math.max(0L, ms / 1000L);
-        long hours = totalSec / 3600L;
-        long mins = (totalSec % 3600L) / 60L;
-        long secs = totalSec % 60L;
-        if (hours > 0L) {
-            return String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs);
-        }
-        return String.format(Locale.US, "%02d:%02d", mins, secs);
+        txtHudTimePos.setText(UiUtils.formatClockMs(posMs));
+        txtHudTimeDur.setText(UiUtils.formatClockMs(durMs));
     }
 
     private void resetHudTimer() {
         handler.removeCallbacks(hideHudTask);
-        handler.postDelayed(hideHudTask, 6500L);
+        // Keep HUD visible while paused so viewers can read episode info & remaining time
+        if (isPlayingState) {
+            handler.postDelayed(hideHudTask, 6500L);
+        }
     }
 
     private void togglePlayPause(@Nullable View restoreFocusView) {
@@ -2531,6 +3072,7 @@ public class PlayerActivity extends AppCompatActivity {
         if (nativePlaybackActive && exoPlayer != null) {
             boolean nextPlay;
             if (exoPlayer.getPlaybackState() == Player.STATE_ENDED) {
+                hideNextEpCountdown();
                 exoPlayer.seekTo(0L);
                 nextPlay = true;
             } else {
@@ -2542,7 +3084,17 @@ public class PlayerActivity extends AppCompatActivity {
             stallWatchdog.setUserPaused(!nextPlay, SystemClock.elapsedRealtime());
             updatePlayPauseIcon();
             updateHudProgress();
-            showFeedback(nextPlay ? "Đang phát" : "Tạm dừng");
+            updateHudTelemetry();
+            if (nextPlay) {
+                if (hudOverlay != null && hudOverlay.getVisibility() == View.VISIBLE) {
+                    resetHudTimer();
+                }
+                showFeedback("Đang phát");
+            } else {
+                handler.removeCallbacks(hideHudTask);
+                String rem = UiUtils.formatRemainingMs(exoPlayer.getCurrentPosition(), exoPlayer.getDuration());
+                showFeedback(rem.isEmpty() ? "Tạm dừng" : ("Tạm dừng  •  " + rem));
+            }
             return;
         }
         dispatchCenterTap(restoreFocusView);
@@ -2590,25 +3142,13 @@ public class PlayerActivity extends AppCompatActivity {
     private void sendSeekKey(boolean forward, @Nullable View restoreFocusView) {
         if (nativePlaybackActive && exoPlayer != null) {
             long dur = exoPlayer.getDuration();
-            if (pendingSeekBaseMs < 0L) {
-                pendingSeekBaseMs = Math.max(0L, exoPlayer.getCurrentPosition());
-                pendingSeekDeltaMs = 0L;
-            }
-            pendingSeekDeltaMs += forward ? 10_000L : -10_000L;
-            long target = pendingSeekBaseMs + pendingSeekDeltaMs;
-            if (target < 0L) {
-                target = 0L;
-                pendingSeekDeltaMs = -pendingSeekBaseMs;
-            }
-            if (dur > 0L && dur != C.TIME_UNSET && target > Math.max(0L, dur - 1000L)) {
-                target = Math.max(0L, dur - 1000L);
-                pendingSeekDeltaMs = target - pendingSeekBaseMs;
-            }
-            long deltaSec = pendingSeekDeltaMs / 1000L;
+            long safeDur = (dur > 0L && dur != C.TIME_UNSET) ? dur : 0L;
+            long target = seekCoalescer.step(exoPlayer.getCurrentPosition(), safeDur, forward);
+            long deltaSec = seekCoalescer.getDeltaMs() / 1000L;
             String sign = deltaSec >= 0L ? "+" : "";
-            String durLabel = (dur > 0L && dur != C.TIME_UNSET) ? (" / " + UiUtils.formatClockMs(dur)) : "";
-            if (hudProgressBar != null && dur > 0L && dur != C.TIME_UNSET) {
-                hudProgressBar.setProgress((int) Math.min(1000L, (target * 1000L) / dur));
+            String durLabel = safeDur > 0L ? (" / " + UiUtils.formatClockMs(safeDur)) : "";
+            if (hudProgressBar != null && safeDur > 0L) {
+                hudProgressBar.setProgress((int) Math.min(1000L, (target * 1000L) / safeDur));
             }
             if (txtHudTimePos != null) {
                 txtHudTimePos.setText(UiUtils.formatClockMs(target));
@@ -2630,20 +3170,16 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void commitPendingSeek() {
-        if (!nativePlaybackActive || exoPlayer == null || pendingSeekBaseMs < 0L) {
-            pendingSeekBaseMs = -1L;
-            pendingSeekDeltaMs = 0L;
+        if (!nativePlaybackActive || exoPlayer == null || !seekCoalescer.hasPendingSeek()) {
+            seekCoalescer.reset();
             return;
         }
         long dur = exoPlayer.getDuration();
-        long target = pendingSeekBaseMs + pendingSeekDeltaMs;
-        if (target < 0L) target = 0L;
-        if (dur > 0L && dur != C.TIME_UNSET) {
-            target = Math.min(target, Math.max(0L, dur - 1000L));
+        long safeDur = (dur > 0L && dur != C.TIME_UNSET) ? dur : 0L;
+        long target = seekCoalescer.consumeTarget(safeDur);
+        if (target >= 0L) {
+            exoPlayer.seekTo(target);
         }
-        pendingSeekBaseMs = -1L;
-        pendingSeekDeltaMs = 0L;
-        exoPlayer.seekTo(target);
         updateHudProgress();
     }
 
@@ -2651,6 +3187,7 @@ public class PlayerActivity extends AppCompatActivity {
         handler.removeCallbacks(hideFeedbackTask);
         txtSeekFeedback.setText(msg);
         txtSeekFeedback.setVisibility(View.VISIBLE);
+        updateTransientBannerMargins();
         handler.postDelayed(hideFeedbackTask, 1800L);
     }
 
@@ -2687,10 +3224,22 @@ public class PlayerActivity extends AppCompatActivity {
         return keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
                 || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY
                 || keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE
+                || keyCode == KeyEvent.KEYCODE_MEDIA_STOP
+                || keyCode == KeyEvent.KEYCODE_SPACE
                 || keyCode == KeyEvent.KEYCODE_MEDIA_REWIND
                 || keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
                 || keyCode == KeyEvent.KEYCODE_MEDIA_NEXT
-                || keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+                || keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                || keyCode == KeyEvent.KEYCODE_CHANNEL_UP
+                || keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN;
+    }
+
+    private static boolean isSystemPassthroughKey(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_VOLUME_UP
+                || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+                || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
+                || keyCode == KeyEvent.KEYCODE_HOME
+                || keyCode == KeyEvent.KEYCODE_POWER;
     }
 
     @Override
@@ -2722,11 +3271,31 @@ public class PlayerActivity extends AppCompatActivity {
                 hideHud();
                 return true;
             }
-            finish();
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastBackPressedMs <= DOUBLE_BACK_EXIT_MS) {
+                finish();
+            } else {
+                lastBackPressedMs = now;
+                showFeedback("Nhấn Back lần nữa để thoát trình phát");
+            }
             return true;
         }
 
+        // Allow opening AND navigating HUD/server drawer even during slow loading so viewers are never trapped
         if (loadingView != null && loadingView.getVisibility() == View.VISIBLE) {
+            if (isSystemPassthroughKey(keyCode)) {
+                return super.dispatchKeyEvent(event);
+            }
+            if (hudOverlay != null && hudOverlay.getVisibility() == View.VISIBLE) {
+                resetHudTimer();
+                return super.dispatchKeyEvent(event);
+            }
+            if (isDown && (keyCode == KeyEvent.KEYCODE_DPAD_UP
+                    || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                    || keyCode == KeyEvent.KEYCODE_MENU
+                    || keyCode == KeyEvent.KEYCODE_INFO)) {
+                showHud();
+            }
             return true;
         }
 
@@ -2746,7 +3315,13 @@ public class PlayerActivity extends AppCompatActivity {
             }
             switch (keyCode) {
                 case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                case KeyEvent.KEYCODE_SPACE:
                     if (event.getRepeatCount() == 0) {
+                        togglePlayPause(restoreFocus);
+                    }
+                    return true;
+                case KeyEvent.KEYCODE_MEDIA_STOP:
+                    if (event.getRepeatCount() == 0 && isPlayingState) {
                         togglePlayPause(restoreFocus);
                     }
                     return true;
@@ -2775,11 +3350,13 @@ public class PlayerActivity extends AppCompatActivity {
                     sendSeekKey(true, restoreFocus);
                     return true;
                 case KeyEvent.KEYCODE_MEDIA_NEXT:
+                case KeyEvent.KEYCODE_CHANNEL_UP:
                     if (event.getRepeatCount() == 0) {
                         playNextEpisode();
                     }
                     return true;
                 case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                case KeyEvent.KEYCODE_CHANNEL_DOWN:
                     if (event.getRepeatCount() == 0) {
                         playPreviousEpisode();
                     }
@@ -2800,6 +3377,9 @@ public class PlayerActivity extends AppCompatActivity {
 
         // HUD is hidden: map TV remote keys cleanly
         if (!isDown) {
+            if (isSystemPassthroughKey(keyCode)) {
+                return super.dispatchKeyEvent(event);
+            }
             return true;
         }
 
@@ -2832,6 +3412,8 @@ public class PlayerActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        // Always commit any coalesced seek BEFORE saving playback progress!
+        commitPendingSeek();
         saveCurrentPlaybackProgress();
         stopStallWatchdog(false);
         stallWatchdog.setUserPaused(true, SystemClock.elapsedRealtime());
@@ -2841,8 +3423,6 @@ public class PlayerActivity extends AppCompatActivity {
         handler.removeCallbacks(progressSaveTask);
         handler.removeCallbacks(commitPendingSeekTask);
         handler.removeCallbacks(prefetchNextEpTask);
-        pendingSeekBaseMs = -1L;
-        pendingSeekDeltaMs = 0L;
         hideNextEpCountdown();
         if (nativePlaybackActive && exoPlayer != null) {
             wasPlayingBeforePause = exoPlayer.getPlayWhenReady();
@@ -2858,13 +3438,14 @@ public class PlayerActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        UiUtils.refreshReducedMotion(this);
         if (webView != null) {
             webView.onResume();
         }
         if (errorView != null && errorView.getVisibility() == View.VISIBLE) {
             return;
         }
-        if (!currentIframeUrl.isEmpty()) {
+        if (!currentIframeUrl.isEmpty() && !nativePlaybackActive) {
             registerAudioWatchdogCallbacks();
         }
         if (nativePlaybackActive && exoPlayer != null) {
@@ -2917,12 +3498,25 @@ public class PlayerActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (activeResolveHandle != null) {
+            activeResolveHandle.cancel();
+            activeResolveHandle = null;
+        }
+        commitPendingSeek();
         saveCurrentPlaybackProgress();
         stopStallWatchdog(true);
         unregisterAudioWatchdogCallbacks();
         cancelTransientCallbacks(true);
         stopNativePlayback(true);
         handler.removeCallbacksAndMessages(null);
+        releaseLoudnessEnhancer();
+        if (displayManager != null && displayListener != null) {
+            try {
+                displayManager.unregisterDisplayListener(displayListener);
+            } catch (Throwable ignored) {
+            }
+            displayListener = null;
+        }
         if (exoPlayer != null) {
             try {
                 exoPlayer.release();

@@ -8,7 +8,7 @@ public final class TsStreamUnwrapper {
 
     public static final int TS_PACKET_SIZE = 188;
     public static final int TS_SYNC_BYTE = 0x47;
-    public static final int MAX_PROBE_OFFSET = 4096;
+    public static final int MAX_PROBE_OFFSET = 16384;
     private static final int PNG_MIN_HEADER_BYTES = 64;
 
     private TsStreamUnwrapper() {

@@ -99,6 +99,23 @@ public final class SmoothVideoRenderer extends MediaCodecVideoRenderer {
     }
 
     @Override
+    protected void onDisabled() {
+        if (playbackCallbackHandler != null) {
+            playbackCallbackHandler.removeCallbacksAndMessages(null);
+        }
+        super.onDisabled();
+    }
+
+    @Override
+    protected void onRelease() {
+        if (playbackCallbackHandler != null) {
+            playbackCallbackHandler.removeCallbacksAndMessages(null);
+            playbackCallbackHandler = null;
+        }
+        super.onRelease();
+    }
+
+    @Override
     public void setPlaybackSpeed(float currentPlaybackSpeed, float targetPlaybackSpeed)
             throws ExoPlaybackException {
         super.setPlaybackSpeed(currentPlaybackSpeed, targetPlaybackSpeed);

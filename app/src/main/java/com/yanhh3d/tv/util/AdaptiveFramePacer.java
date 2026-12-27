@@ -22,12 +22,17 @@ public final class AdaptiveFramePacer {
     private static final int SENT_RING_SIZE = 64;
 
     private static final long[] CANDIDATE_PERIODS_NS = {
-            20_000_000L, // 50.000 Hz
+            8_333_333L,  // 120.000 Hz
+            8_341_667L,  // 119.880 Hz
             16_666_667L, // 60.000 Hz
-            16_683_333L  // 59.940 Hz
+            16_683_333L, // 59.940 Hz
+            20_000_000L, // 50.000 Hz
+            20_833_333L, // 48.000 Hz
+            41_666_667L, // 24.000 Hz
+            41_708_375L  // 23.976 Hz
     };
 
-    private final long reportedDisplayPeriodNs;
+    private volatile long reportedDisplayPeriodNs;
     private final long[] sentPtsUs = new long[SENT_RING_SIZE];
     private final long[] sentTargetNs = new long[SENT_RING_SIZE];
     private final double[] candidateResidualNs = new double[CANDIDATE_PERIODS_NS.length];
@@ -86,6 +91,44 @@ public final class AdaptiveFramePacer {
 
     public synchronized void onFormatFrameRate(float frameRate) {
         this.formatFrameRate = frameRate;
+    }
+
+    public synchronized float getFormatFrameRate() {
+        return formatFrameRate;
+    }
+
+    public synchronized void updateReportedDisplayRefreshHz(float refreshHz) {
+        if (refreshHz > 10f && refreshHz < 300f) {
+            this.reportedDisplayPeriodNs = Math.round(1_000_000_000.0d / refreshHz);
+            if (measuredHwPeriodNs > 0L) {
+                if (isPeriodCompatibleWithDisplay(measuredHwPeriodNs, reportedDisplayPeriodNs)) {
+                    displayMatchConfirmed = true;
+                    displayMismatchDetected = false;
+                } else {
+                    displayMatchConfirmed = false;
+                    displayMismatchDetected = true;
+                }
+            }
+        }
+    }
+
+    static boolean isPeriodCompatibleWithDisplay(long hwPeriodNs, long displayPeriodNs) {
+        if (hwPeriodNs <= 0L || displayPeriodNs <= 0L) {
+            return false;
+        }
+        long diff = Math.abs(hwPeriodNs - displayPeriodNs);
+        if (diff <= DISPLAY_MATCH_TOLERANCE_NS) {
+            return true;
+        }
+        // Handle 120Hz / 48Hz integer multiples (e.g., 24fps or 60fps on 120Hz panel)
+        long larger = Math.max(hwPeriodNs, displayPeriodNs);
+        long smaller = Math.min(hwPeriodNs, displayPeriodNs);
+        long ratio = Math.round((double) larger / smaller);
+        if (ratio >= 2L && ratio <= 5L) {
+            long multipleErr = Math.abs(larger - (smaller * ratio));
+            return multipleErr <= (DISPLAY_MATCH_TOLERANCE_NS * ratio);
+        }
+        return false;
     }
 
     public synchronized long getMeasuredHwPeriodNs() {
@@ -223,8 +266,7 @@ public final class AdaptiveFramePacer {
         }
         if (bestErr <= PERIOD_LOCK_RESIDUAL_NS) {
             measuredHwPeriodNs = CANDIDATE_PERIODS_NS[bestIdx];
-            long diffFromDisplay = Math.abs(measuredHwPeriodNs - reportedDisplayPeriodNs);
-            if (diffFromDisplay <= DISPLAY_MATCH_TOLERANCE_NS) {
+            if (isPeriodCompatibleWithDisplay(measuredHwPeriodNs, reportedDisplayPeriodNs)) {
                 displayMatchConfirmed = true;
                 displayMismatchDetected = false;
             } else {

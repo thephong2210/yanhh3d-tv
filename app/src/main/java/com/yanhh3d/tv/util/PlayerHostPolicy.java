@@ -115,7 +115,7 @@ public final class PlayerHostPolicy {
     private static final String HLS_BRIDGE_IIFE =
             "(function(p,cfg){try{"
                     + "var post=function(ev,v){try{if(window.parent&&window.parent!==window){"
-                    + "window.parent.postMessage({__yanhhEvt:ev,paused:!!(v&&v.paused),muted:!!(v&&v.muted),t:v?Number(v.currentTime||0):0},\"*\");"
+                    + "window.parent.postMessage({__yanhhEvt:ev,paused:!!(v&&v.paused),muted:!!(v&&v.muted),t:v?Number(v.currentTime||0):0,d:v?Number(v.duration||0):0},\"*\");"
                     + "}}catch(_){}};"
                     + "if(p&&p.playerId){window.__yanhhPlayerId=p.playerId;}"
                     + "var h=p&&p.hlsjs;"
@@ -135,14 +135,15 @@ public final class PlayerHostPolicy {
                     + "if(!d||d.live||!Array.isArray(d.fragments)||d.fragments.length===0)return;"
                     + "var frags=d.fragments.filter(function(f){return f&&f.sn!==\"initSegment\";});"
                     + "if(frags.length===0)return;"
-                    + "var realEncrypted=frags.some(function(f){"
+                    + "var unsupportedEncrypted=frags.some(function(f){"
                     + "var kd=f.decryptdata;"
                     + "if(!kd)return !1;"
-                    + "if(kd.key)return !0;"
                     + "var m=String(kd.method||\"\").toUpperCase();"
-                    + "return m===\"AES-128\"||m===\"AES-256\"||m===\"SAMPLE-AES-CENC\"||m===\"SAMPLE-AES-CTR\";"
+                    + "if(m===\"\"||m===\"NONE\")return !1;"
+                    + "if(m===\"AES-128\"&&kd.uri&&!kd.key)return !1;"
+                    + "return m===\"AES-256\"||m===\"SAMPLE-AES-CENC\"||m===\"SAMPLE-AES-CTR\"||!!kd.key;"
                     + "});"
-                    + "if(realEncrypted)return;"
+                    + "if(unsupportedEncrypted)return;"
                     + "window.__yanhhNativeSent=!0;"
                     + "window.__yanhhFrags=frags;"
                     + "try{h.stopLoad();}catch(_){}"
@@ -168,7 +169,14 @@ public final class PlayerHostPolicy {
                     + "targetduration:Math.max(1,Math.ceil(Number(d.targetduration||10))),"
                     + "totalduration:Number(d.totalduration||0),"
                     + "starttime:st>0?st:0,"
-                    + "fragments:frags.map(function(f,idx){return {i:idx,d:Number(f.duration||10),u:String(f.url||\"\")};})"
+                    + "fragments:frags.map(function(f,idx){"
+                    + "var kd=f.decryptdata;"
+                    + "var km=(kd&&kd.method)?String(kd.method).toUpperCase():\"\";"
+                    + "var ku=(kd&&kd.uri)?String(kd.uri):\"\";"
+                    + "var kiv=\"\";"
+                    + "if(kd&&kd.iv&&kd.iv.length){kiv=\"0x\";for(var j=0;j<kd.iv.length;j++){var hx=kd.iv[j].toString(16);kiv+=(hx.length<2?\"0\":\"\")+hx;}}"
+                    + "return {i:idx,d:Number(f.duration||10),u:String(f.url||\"\"),km:km,ku:ku,kiv:kiv,disc:!!f.ccChanged};"
+                    + "})"
                     + "};"
                     + "if(window.parent&&window.parent!==window){"
                     + "window.parent.postMessage({__yanhhNativeManifest:out},\"*\");"
@@ -219,13 +227,14 @@ public final class PlayerHostPolicy {
                     + "v.addEventListener(\"pause\",function(){if(v.paused&&!v.ended)post(\"pause\",v);});"
                     + "v.addEventListener(\"waiting\",function(){post(\"waiting\",v);});"
                     + "v.addEventListener(\"ended\",function(){post(\"ended\",v);});"
-                    + "v.addEventListener(\"timeupdate\",function(){if(!v.__yanhhPlayingSent&&!v.paused&&v.currentTime>0){v.__yanhhPlayingSent=!0;post(\"playing\",v);}});"
+                    + "v.addEventListener(\"timeupdate\",function(){if(!v.__yanhhPlayingSent&&!v.paused&&v.currentTime>0){v.__yanhhPlayingSent=!0;post(\"playing\",v);}"
+                    + "var now=Date.now();if(!v.paused&&v.currentTime>3&&(!v.__yanhhLastProg||now-v.__yanhhLastProg>=10000)){v.__yanhhLastProg=now;post(\"progress\",v);}});"
                     + "}"
                     + "if(!v.paused&&!v.__yanhhPlayingSent){v.__yanhhPlayingSent=!0;post(\"playing\",v);}"
                     + "}"
                     + "}catch(_){}})(this,o)";
-    private static final String HLS_PATCH_INIT_TARGET =
-            "o.appendErrorMaxRetry=1,this.hlsjs=new Dl(o)";
+    private static final java.util.regex.Pattern HLS_PATCH_INIT_REGEX =
+            java.util.regex.Pattern.compile("o\\.appendErrorMaxRetry=1,this\\.hlsjs=new ([A-Za-z0-9_$]+)\\(o\\)");
     private static final String HLS_PATCH_INIT_REPLACEMENT =
             "(o.__yanhhDrm=(o&&o.drmSystems&&o.drmSystems[\"url.streamingkeydelivery\"])||null),"
                     + "(o.__yanhhFlush=o.__yanhhDrm&&o.__yanhhDrm.flush),"
@@ -258,13 +267,7 @@ public final class PlayerHostPolicy {
     private PlayerHostPolicy() {}
 
     public static boolean isAutoplayEmbedHost(String host) {
-        if (host == null || host.trim().isEmpty()) {
-            return false;
-        }
-        String lower = host.trim().toLowerCase(Locale.ROOT);
-        while (lower.endsWith(".")) {
-            lower = lower.substring(0, lower.length() - 1);
-        }
+        String lower = normalizeHost(host);
         if (lower.isEmpty()) {
             return false;
         }
@@ -377,8 +380,11 @@ public final class PlayerHostPolicy {
         }
         String out = script;
         boolean matched = false;
-        if (out.contains(HLS_PATCH_INIT_TARGET)) {
-            out = out.replace(HLS_PATCH_INIT_TARGET, HLS_PATCH_INIT_REPLACEMENT);
+        java.util.regex.Matcher initMatcher = HLS_PATCH_INIT_REGEX.matcher(out);
+        if (initMatcher.find()) {
+            String ctor = initMatcher.group(1);
+            String replacement = HLS_PATCH_INIT_REPLACEMENT.replace("new Dl(o)", "new " + ctor + "(o)");
+            out = initMatcher.replaceFirst(java.util.regex.Matcher.quoteReplacement(replacement));
             matched = true;
         }
         if (out.contains(HLS_PATCH_BACK_FRONT_TARGET)) {
@@ -405,10 +411,10 @@ public final class PlayerHostPolicy {
     }
 
     public static boolean isPreservedVideoHost(String host) {
-        if (host == null || host.trim().isEmpty()) {
+        String lower = normalizeHost(host);
+        if (lower.isEmpty()) {
             return false;
         }
-        String lower = host.trim().toLowerCase(Locale.ROOT);
         for (String allowed : PRESERVED_VIDEO_HOSTS) {
             if (matchesDomain(lower, allowed)) {
                 return true;
@@ -418,10 +424,10 @@ public final class PlayerHostPolicy {
     }
 
     public static boolean isBlockedTrackerHost(String host) {
-        if (host == null || host.trim().isEmpty()) {
+        String lower = normalizeHost(host);
+        if (lower.isEmpty()) {
             return false;
         }
-        String lower = host.trim().toLowerCase(Locale.ROOT);
         if (isPreservedVideoHost(lower)) {
             return false;
         }
@@ -434,10 +440,14 @@ public final class PlayerHostPolicy {
     }
 
     public static boolean isAllowedNavigationHost(String host, String currentIframeHost) {
-        if (host == null || host.trim().isEmpty()) {
+        return isAllowedNavigationHost(host, currentIframeHost, null);
+    }
+
+    public static boolean isAllowedNavigationHost(String host, String currentIframeHost, String activeBaseHost) {
+        String lower = normalizeHost(host);
+        if (lower.isEmpty()) {
             return false;
         }
-        String lower = host.trim().toLowerCase(Locale.ROOT);
         if (isBlockedTrackerHost(lower)) {
             return false;
         }
@@ -446,10 +456,55 @@ public final class PlayerHostPolicy {
                 || matchesDomain(lower, "streamfreevip.vip")) {
             return true;
         }
-        if (currentIframeHost != null && !currentIframeHost.trim().isEmpty()) {
-            return matchesDomain(lower, currentIframeHost.trim().toLowerCase(Locale.ROOT));
+        String normBase = normalizeHost(activeBaseHost);
+        if (!normBase.isEmpty() && matchesDomain(lower, normBase)) {
+            return true;
+        }
+        String normIframe = normalizeHost(currentIframeHost);
+        if (!normIframe.isEmpty()) {
+            return matchesDomain(lower, normIframe);
         }
         return false;
+    }
+
+    public static boolean isHttpOrHttpsUrl(String url) {
+        if (url == null) {
+            return false;
+        }
+        String trimmed = url.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= 0x20 || c == 0x7F) {
+                return false;
+            }
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (!lower.startsWith("https://") && !lower.startsWith("http://")) {
+            return false;
+        }
+        return !extractHost(trimmed).isEmpty();
+    }
+
+    public static String escapeHtmlAttr(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length() + 16);
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            switch (c) {
+                case '&': sb.append("&amp;"); break;
+                case '"': sb.append("&quot;"); break;
+                case '\'': sb.append("&#39;"); break;
+                case '<': sb.append("&lt;"); break;
+                case '>': sb.append("&gt;"); break;
+                default: sb.append(c); break;
+            }
+        }
+        return sb.toString();
     }
 
     public static boolean isPlayerMountResource(String url) {
@@ -537,19 +592,39 @@ public final class PlayerHostPolicy {
         if (schemeIdx >= 0) {
             s = s.substring(schemeIdx + 3);
         }
-        int slashIdx = s.indexOf('/');
-        if (slashIdx >= 0) {
-            s = s.substring(0, slashIdx);
+        int slashIdx = s.length();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '/' || c == '\\' || c == '?' || c == '#') {
+                slashIdx = i;
+                break;
+            }
         }
+        s = s.substring(0, slashIdx);
         int atIdx = s.lastIndexOf('@');
         if (atIdx >= 0) {
             s = s.substring(atIdx + 1);
+        }
+        if (s.startsWith("[")) {
+            int closeBracket = s.indexOf(']');
+            return closeBracket > 1 ? s.substring(1, closeBracket) : "";
         }
         int portIdx = s.indexOf(':');
         if (portIdx >= 0) {
             s = s.substring(0, portIdx);
         }
         return s;
+    }
+
+    private static String normalizeHost(String host) {
+        if (host == null) {
+            return "";
+        }
+        String lower = host.trim().toLowerCase(Locale.ROOT);
+        while (lower.endsWith(".")) {
+            lower = lower.substring(0, lower.length() - 1);
+        }
+        return lower;
     }
 
     private static boolean sameEndpoint(String a, String b) {

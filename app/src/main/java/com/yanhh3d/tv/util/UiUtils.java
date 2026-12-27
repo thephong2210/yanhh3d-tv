@@ -12,6 +12,7 @@ import java.util.Locale;
 public final class UiUtils {
 
     private static final DecelerateInterpolator DECEL = new DecelerateInterpolator();
+    private static volatile Boolean cachedReducedMotion = null;
 
     private UiUtils() {}
 
@@ -19,33 +20,65 @@ public final class UiUtils {
         return Math.round(dp * context.getResources().getDisplayMetrics().density);
     }
 
-    public static boolean isReducedMotion(Context context) {
-        if (context == null) return false;
+    public static void refreshReducedMotion(Context context) {
+        if (context == null) return;
         try {
             float scale = Settings.Global.getFloat(
                     context.getContentResolver(),
                     Settings.Global.ANIMATOR_DURATION_SCALE,
                     1.0f);
-            return scale == 0f;
+            cachedReducedMotion = (scale == 0f);
         } catch (Throwable ignored) {
-            return false;
+            cachedReducedMotion = Boolean.FALSE;
         }
     }
 
+    public static boolean isReducedMotion(Context context) {
+        Boolean cached = cachedReducedMotion;
+        if (cached != null) {
+            return cached;
+        }
+        if (context == null) {
+            return false;
+        }
+        refreshReducedMotion(context);
+        return Boolean.TRUE.equals(cachedReducedMotion);
+    }
+
     public static void applyFocusScale(View view, boolean hasFocus, float focusedScale) {
-        float target = hasFocus ? focusedScale : 1.0f;
+        applyFocusScale(view, hasFocus, focusedScale, 0f);
+    }
+
+    public static void applyFocusScale(View view, boolean hasFocus, float focusedScale, float focusedElevationDp) {
+        float targetScale = hasFocus ? focusedScale : 1.0f;
+        float targetZ = (hasFocus && focusedElevationDp > 0f && view.getContext() != null)
+                ? focusedElevationDp * view.getContext().getResources().getDisplayMetrics().density
+                : 0f;
         view.animate().cancel();
         if (isReducedMotion(view.getContext())) {
-            view.setScaleX(target);
-            view.setScaleY(target);
+            view.setScaleX(targetScale);
+            view.setScaleY(targetScale);
+            if (focusedElevationDp > 0f) {
+                view.setTranslationZ(targetZ);
+            }
             return;
         }
-        view.animate()
-                .scaleX(target)
-                .scaleY(target)
-                .setDuration(140L)
-                .setInterpolator(DECEL)
-                .start();
+        if (focusedElevationDp > 0f) {
+            view.animate()
+                    .scaleX(targetScale)
+                    .scaleY(targetScale)
+                    .translationZ(targetZ)
+                    .setDuration(140L)
+                    .setInterpolator(DECEL)
+                    .start();
+        } else {
+            view.animate()
+                    .scaleX(targetScale)
+                    .scaleY(targetScale)
+                    .setDuration(140L)
+                    .setInterpolator(DECEL)
+                    .start();
+        }
     }
 
     public static String formatClockMs(long ms) {
@@ -59,7 +92,30 @@ public final class UiUtils {
         return String.format(Locale.US, "%02d:%02d", mins, secs);
     }
 
+    public static String formatRemainingMs(long positionMs, long durationMs) {
+        if (durationMs <= 0L) {
+            return "";
+        }
+        long remaining = Math.max(0L, durationMs - Math.max(0L, positionMs));
+        return "Còn " + formatClockMs(remaining);
+    }
+
     public static String formatCurrentWallClock() {
         return new SimpleDateFormat("HH:mm", Locale.getDefault()).format(new Date());
+    }
+
+    /**
+     * Deterministic 64-bit FNV-1a hash for RecyclerView stable IDs independent of item position.
+     */
+    public static long stableId(String key) {
+        if (key == null || key.isEmpty()) {
+            return -1L;
+        }
+        long hash = 0xcbf29ce484222325L;
+        for (int i = 0; i < key.length(); i++) {
+            hash ^= key.charAt(i);
+            hash *= 0x100000001b3L;
+        }
+        return hash == -1L ? 0L : hash;
     }
 }
