@@ -3,12 +3,21 @@
     <color name="bg_oled">#050508</color>
     <color name="bg_surface">#10121A</color>
     <color name="bg_elevated">#191D2A</color>
+    <color name="bg_focused_neutral">#282E42</color>
+    <color name="bg_ep_watched">#111827</color>
     <color name="bg_hud">#CC07090F</color>
-    <color name="accent_primary">#E11D48</color>
-    <color name="accent_primary_focus">#FF335E</color>
+    <color name="overlay_hud_scrim">#66000000</color>
+    <color name="overlay_loading">#E6050508</color>
+    <color name="overlay_error">#F2050508</color>
+    <color name="accent_primary">#BE123C</color>
+    <color name="accent_primary_focus">#D41645</color>
     <color name="accent_gold">#F59E0B</color>
+    <color name="badge_new_bg">#E6065F46</color>
+    <color name="badge_new_text">#D1FAE5</color>
     <color name="text_primary">#F8FAFC</color>
-    <color name="text_secondary">#94A3B8</color>
+    <color name="text_secondary">#A3B1C6</color>
     <color name="border_subtle">#262B3D</color>
+    <color name="border_watched">#334155</color>
+    <color name="progress_track">#4D050508</color>
     <color name="focus_ring">#FFFFFF</color>
 </resources>

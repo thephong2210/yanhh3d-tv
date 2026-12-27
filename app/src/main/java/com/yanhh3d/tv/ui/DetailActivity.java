@@ -9,12 +9,16 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import androidx.annotation.Nullable;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.recyclerview.widget.SimpleItemAnimator;
 
 import com.yanhh3d.tv.R;
+import com.yanhh3d.tv.data.RequestHandle;
+import com.yanhh3d.tv.data.SessionEpisodeStore;
 import com.yanhh3d.tv.data.WatchStore;
 import com.yanhh3d.tv.data.YanParser;
 import com.yanhh3d.tv.data.YanRepository;
@@ -29,6 +33,7 @@ import com.yanhh3d.tv.util.UiUtils;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 public class DetailActivity extends AppCompatActivity {
 
@@ -48,8 +53,9 @@ public class DetailActivity extends AppCompatActivity {
     private boolean newestFirst = true;
     private int activeChunkIndex = 0;
     private int detailLoadToken = 0;
+    private RequestHandle activeLoadHandle;
 
-    private View btnBack, btnPlayMain, btnFavorite, btnServerPref, btnAutoDowngrade, btnAutoNext;
+    private View btnBack, btnPlayMain, btnFavorite, btnServerPref, btnAutoDowngrade, btnAutoNext, btnExpandSynopsis, btnRelatedMovies;
     private View detailResumeContainer;
     private ProgressBar detailResumeProgress;
     private ImageView imgPoster, imgDetailBg, imgFavorite;
@@ -57,7 +63,7 @@ public class DetailActivity extends AppCompatActivity {
     private TextView txtPlayMain, txtFavorite, txtServerPref, txtAutoDowngrade, txtAutoNext;
     private RecyclerView rvChunks, rvEpisodes;
     private View loadingView, errorView;
-    private TextView txtError, btnRetry;
+    private TextView txtError, btnRetry, btnErrorBack;
 
     private PillAdapter chunkAdapter;
     private EpisodeAdapter episodeAdapter;
@@ -68,7 +74,7 @@ public class DetailActivity extends AppCompatActivity {
         setContentView(R.layout.activity_detail);
 
         repo = YanRepository.getInstance();
-        store = new WatchStore(this);
+        store = WatchStore.getInstance(this);
 
         seriesUrl = getIntent().getStringExtra(EXTRA_SERIES_URL);
         initialTitle = getIntent().getStringExtra(EXTRA_SERIES_TITLE);
@@ -81,8 +87,8 @@ public class DetailActivity extends AppCompatActivity {
 
         if (initialTitle != null) txtTitle.setText(initialTitle);
         if (initialPoster != null) {
-            ImageLoader.getInstance().load(imgPoster, initialPoster);
-            ImageLoader.getInstance().load(imgDetailBg, initialPoster);
+            ImageLoader.getInstance().load(imgPoster, initialPoster, 380);
+            ImageLoader.getInstance().load(imgDetailBg, initialPoster, 720);
         }
         if (initialBadge != null && !initialBadge.isEmpty()) txtStatus.setText(initialBadge);
         updateFavoriteUi();
@@ -96,6 +102,7 @@ public class DetailActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        UiUtils.refreshReducedMotion(this);
         updateServerPrefUi();
         updateAutoDowngradeUi();
         updateAutoNextUi();
@@ -106,6 +113,15 @@ public class DetailActivity extends AppCompatActivity {
         }
     }
 
+    @Override
+    protected void onDestroy() {
+        if (activeLoadHandle != null) {
+            activeLoadHandle.cancel();
+            activeLoadHandle = null;
+        }
+        super.onDestroy();
+    }
+
     private void bindViews() {
         btnBack = findViewById(R.id.btn_back);
         btnPlayMain = findViewById(R.id.btn_play_main);
@@ -113,6 +129,8 @@ public class DetailActivity extends AppCompatActivity {
         btnServerPref = findViewById(R.id.btn_server_pref);
         btnAutoDowngrade = findViewById(R.id.btn_auto_downgrade);
         btnAutoNext = findViewById(R.id.btn_auto_next);
+        btnExpandSynopsis = findViewById(R.id.btn_expand_synopsis);
+        btnRelatedMovies = findViewById(R.id.btn_related_movies);
         detailResumeContainer = findViewById(R.id.detail_resume_container);
         detailResumeProgress = findViewById(R.id.detail_resume_progress);
 
@@ -139,11 +157,19 @@ public class DetailActivity extends AppCompatActivity {
         errorView = findViewById(R.id.error_view);
         txtError = findViewById(R.id.txt_error);
         btnRetry = findViewById(R.id.btn_retry);
+        btnErrorBack = findViewById(R.id.btn_error_back);
+    }
+
+    private static void disableChangeAnimations(RecyclerView rv) {
+        if (rv != null && rv.getItemAnimator() instanceof SimpleItemAnimator) {
+            ((SimpleItemAnimator) rv.getItemAnimator()).setSupportsChangeAnimations(false);
+        }
     }
 
     private void setupRecyclerViews() {
         rvChunks.setLayoutManager(new LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false));
-        chunkAdapter = new PillAdapter((item, pos) -> {
+        disableChangeAnimations(rvChunks);
+        chunkAdapter = new PillAdapter((pos, item) -> {
             if ("toggle_order".equals(item.id)) {
                 newestFirst = !newestFirst;
                 rebuildOrderedEpisodes();
@@ -157,14 +183,26 @@ public class DetailActivity extends AppCompatActivity {
         });
         rvChunks.setAdapter(chunkAdapter);
 
-        rvEpisodes.setLayoutManager(new GridLayoutManager(this, 6));
-        episodeAdapter = new EpisodeAdapter(this::launchPlayerForEpisode);
+        // 5 columns gives Vietnamese episode labels ("Tập 120 TM") ample horizontal breathing room
+        rvEpisodes.setLayoutManager(new GridLayoutManager(this, 5));
+        disableChangeAnimations(rvEpisodes);
+        episodeAdapter = new EpisodeAdapter((pos, ep) -> launchPlayerForEpisode(ep));
         rvEpisodes.setAdapter(episodeAdapter);
     }
 
     private void setupListeners() {
         btnBack.setOnClickListener(v -> finish());
         btnRetry.setOnClickListener(v -> loadDetail());
+        if (btnErrorBack != null) {
+            btnErrorBack.setOnClickListener(v -> finish());
+        }
+
+        if (btnExpandSynopsis != null) {
+            btnExpandSynopsis.setOnClickListener(v -> showFullSynopsisDialog());
+        }
+        if (btnRelatedMovies != null) {
+            btnRelatedMovies.setOnClickListener(v -> showRelatedMoviesDialog());
+        }
 
         btnFavorite.setOnClickListener(v -> {
             String title = detail != null && !detail.title.isEmpty() ? detail.title : (initialTitle == null ? "" : initialTitle);
@@ -199,10 +237,45 @@ public class DetailActivity extends AppCompatActivity {
             }
         });
 
-        View[] focusables = {btnBack, btnAutoNext, btnAutoDowngrade, btnPlayMain, btnFavorite, btnServerPref, btnRetry};
+        View[] focusables = {btnBack, btnAutoNext, btnAutoDowngrade, btnExpandSynopsis, btnRelatedMovies,
+                btnPlayMain, btnFavorite, btnServerPref, btnRetry, btnErrorBack};
         for (View fv : focusables) {
-            fv.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.04f));
+            if (fv == null) continue;
+            fv.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.04f, 4f));
         }
+    }
+
+    private void showFullSynopsisDialog() {
+        if (detail == null || detail.description.isEmpty()) return;
+        new AlertDialog.Builder(this, R.style.Theme_YanTV_Dialog)
+                .setTitle(detail.title.isEmpty() ? "Nội dung phim" : detail.title)
+                .setMessage(detail.description)
+                .setPositiveButton("Đóng", null)
+                .show();
+    }
+
+    private void showRelatedMoviesDialog() {
+        if (detail == null || detail.relatedMovies.isEmpty()) return;
+        String[] labels = new String[detail.relatedMovies.size()];
+        for (int i = 0; i < detail.relatedMovies.size(); i++) {
+            MovieItem m = detail.relatedMovies.get(i);
+            labels[i] = m.badge.isEmpty() ? m.title : (m.title + "  •  " + m.badge);
+        }
+        new AlertDialog.Builder(this, R.style.Theme_YanTV_Dialog)
+                .setTitle(R.string.related_movies)
+                .setItems(labels, (dialog, which) -> {
+                    if (which >= 0 && which < detail.relatedMovies.size()) {
+                        MovieItem chosen = detail.relatedMovies.get(which);
+                        Intent intent = new Intent(this, DetailActivity.class);
+                        intent.putExtra(EXTRA_SERIES_URL, chosen.url);
+                        intent.putExtra(EXTRA_SERIES_TITLE, chosen.title);
+                        intent.putExtra(EXTRA_SERIES_POSTER, chosen.posterUrl);
+                        intent.putExtra(EXTRA_SERIES_BADGE, chosen.badge);
+                        startActivity(intent);
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
     }
 
     private void loadDetail() {
@@ -210,11 +283,15 @@ public class DetailActivity extends AppCompatActivity {
             showError("Đường dẫn phim không hợp lệ.");
             return;
         }
+        if (activeLoadHandle != null) {
+            activeLoadHandle.cancel();
+        }
         final int token = ++detailLoadToken;
         loadingView.setVisibility(View.VISIBLE);
         errorView.setVisibility(View.GONE);
+        loadingView.requestFocus();
 
-        repo.loadSeriesDetail(seriesUrl, new YanRepository.Callback<SeriesDetail>() {
+        activeLoadHandle = repo.loadSeriesDetail(seriesUrl, new YanRepository.Callback<SeriesDetail>() {
             @Override
             public void onSuccess(SeriesDetail result) {
                 if (token != detailLoadToken || isFinishing() || isDestroyed()) return;
@@ -226,10 +303,7 @@ public class DetailActivity extends AppCompatActivity {
             @Override
             public void onError(String message) {
                 if (token != detailLoadToken || isFinishing() || isDestroyed()) return;
-                loadingView.setVisibility(View.GONE);
-                errorView.setVisibility(View.VISIBLE);
-                txtError.setText(message);
-                btnRetry.requestFocus();
+                showError(message);
             }
         });
     }
@@ -243,8 +317,8 @@ public class DetailActivity extends AppCompatActivity {
             txtOriginalTitle.setVisibility(View.GONE);
         }
         if (!d.posterUrl.isEmpty()) {
-            ImageLoader.getInstance().load(imgPoster, d.posterUrl);
-            ImageLoader.getInstance().load(imgDetailBg, d.posterUrl);
+            ImageLoader.getInstance().load(imgPoster, d.posterUrl, 380);
+            ImageLoader.getInstance().load(imgDetailBg, d.posterUrl, 720);
         }
         txtStatus.setText(!d.status.isEmpty() ? d.status : (!TextUtils.isEmpty(initialBadge) ? initialBadge : "4K"));
         txtHeaderGenres.setText(d.genres.isEmpty() ? "" : TextUtils.join("  •  ", d.genres));
@@ -256,26 +330,40 @@ public class DetailActivity extends AppCompatActivity {
         txtMetaInfo.setText(meta.toString().trim());
 
         txtDescription.setText(d.description);
+        if (btnExpandSynopsis != null) {
+            btnExpandSynopsis.setVisibility(d.description.length() > 160 ? View.VISIBLE : View.GONE);
+        }
+        if (btnRelatedMovies != null) {
+            btnRelatedMovies.setVisibility(d.relatedMovies.isEmpty() ? View.GONE : View.VISIBLE);
+        }
         refreshPlayButtonText();
         rebuildOrderedEpisodes();
-        btnPlayMain.requestFocus();
+        if (d.episodes.isEmpty()) {
+            btnFavorite.requestFocus();
+        } else {
+            btnPlayMain.requestFocus();
+        }
     }
 
     private void refreshPlayButtonText() {
         WatchHistoryItem hist = store.findHistoryForSeries(seriesUrl);
         boolean empty = detail != null && detail.episodes.isEmpty();
         btnPlayMain.setEnabled(!empty);
+        btnPlayMain.setFocusable(!empty);
         btnPlayMain.setAlpha(empty ? 0.5f : 1f);
         if (empty) {
-            txtPlayMain.setText("Chưa có tập phim");
+            txtPlayMain.setText(R.string.no_episodes);
         } else if (hist != null && !hist.epTitle.isEmpty()) {
             if (hist.hasResumablePosition()) {
-                txtPlayMain.setText("Xem tiếp " + hist.epTitle + " (" + UiUtils.formatClockMs(hist.positionMs) + ")");
+                txtPlayMain.setText(getString(
+                        R.string.watch_continue_ep_pos,
+                        hist.epTitle,
+                        UiUtils.formatClockMs(hist.positionMs)));
             } else {
-                txtPlayMain.setText("Xem tiếp " + hist.epTitle);
+                txtPlayMain.setText(getString(R.string.watch_continue_ep, hist.epTitle));
             }
         } else if (detail != null && !detail.episodes.isEmpty()) {
-            txtPlayMain.setText("Xem " + detail.episodes.get(0).title);
+            txtPlayMain.setText(getString(R.string.watch_ep, detail.episodes.get(0).title));
         } else {
             txtPlayMain.setText(R.string.watch_now);
         }
@@ -285,13 +373,16 @@ public class DetailActivity extends AppCompatActivity {
                 detailResumeContainer.setVisibility(View.VISIBLE);
                 detailResumeProgress.setProgress(hist.getProgressPermille());
                 if (hist.isCompleted()) {
-                    txtResumeHint.setText("Đã xem xong " + hist.epTitle);
+                    txtResumeHint.setText(getString(R.string.resume_completed, hist.epTitle));
                 } else {
                     long remainMs = Math.max(0L, hist.durationMs - hist.positionMs);
                     long remainMin = Math.max(1L, Math.round(remainMs / 60_000.0));
-                    txtResumeHint.setText(hist.epTitle + "  •  " + UiUtils.formatClockMs(hist.positionMs)
-                            + " / " + UiUtils.formatClockMs(hist.durationMs)
-                            + "  (còn ~" + remainMin + " phút)");
+                    txtResumeHint.setText(getString(
+                            R.string.resume_remaining,
+                            hist.epTitle,
+                            UiUtils.formatClockMs(hist.positionMs),
+                            UiUtils.formatClockMs(hist.durationMs),
+                            remainMin));
                 }
             } else {
                 detailResumeContainer.setVisibility(View.GONE);
@@ -316,7 +407,6 @@ public class DetailActivity extends AppCompatActivity {
         orderedEpisodes.clear();
         orderedEpisodes.addAll(detail.episodes);
 
-        // Normalize ordering according to newestFirst toggle
         if (orderedEpisodes.size() > 1) {
             boolean currentlyNewestFirst = YanParser.isNewestFirstOrder(orderedEpisodes);
             if (newestFirst != currentlyNewestFirst) {
@@ -361,7 +451,7 @@ public class DetailActivity extends AppCompatActivity {
 
     private void showChunk(int chunkIdx) {
         if (orderedEpisodes.isEmpty()) {
-            episodeAdapter.submitList(Collections.emptyList(), "");
+            episodeAdapter.submitList(Collections.emptyList(), "", Collections.emptySet());
             return;
         }
         int start = Math.max(0, chunkIdx * CHUNK_SIZE);
@@ -371,13 +461,13 @@ public class DetailActivity extends AppCompatActivity {
         int end = Math.min(orderedEpisodes.size(), start + CHUNK_SIZE);
         WatchHistoryItem hist = store.findHistoryForSeries(seriesUrl);
         String activeSlug = hist != null ? hist.epSlug : "";
-        episodeAdapter.submitList(orderedEpisodes.subList(start, end), activeSlug);
+        Set<String> watched = store.getWatchedEpisodesForSeries(seriesUrl);
+        episodeAdapter.submitList(orderedEpisodes.subList(start, end), activeSlug, watched);
     }
 
     private void launchPlayerForEpisode(EpisodeItem ep) {
         if (detail == null || ep == null) return;
 
-        // Build ascending episode list (1 -> N) for natural Prev/Next episode navigation
         ArrayList<EpisodeItem> ascList = new ArrayList<>(detail.episodes);
         if (ascList.size() > 1 && YanParser.isNewestFirstOrder(ascList)) {
             Collections.reverse(ascList);
@@ -392,28 +482,33 @@ public class DetailActivity extends AppCompatActivity {
         }
 
         ArrayList<ServerOption> servers = new ArrayList<>(detail.servers);
+        // Use in-memory SessionEpisodeStore to prevent TransactionTooLargeException on 500–2000 ep Donghua series
+        String sessionToken = SessionEpisodeStore.put(ascList, servers);
 
         Intent intent = new Intent(this, PlayerActivity.class);
         intent.putExtra(PlayerActivity.EXTRA_SERIES_URL, seriesUrl);
         intent.putExtra(PlayerActivity.EXTRA_SERIES_TITLE, !detail.title.isEmpty() ? detail.title : initialTitle);
         intent.putExtra(PlayerActivity.EXTRA_SERIES_POSTER, !detail.posterUrl.isEmpty() ? detail.posterUrl : initialPoster);
         intent.putExtra(PlayerActivity.EXTRA_POST_ID, !ep.postId.isEmpty() ? ep.postId : detail.postId);
-        intent.putExtra(PlayerActivity.EXTRA_EPISODES, ascList);
         intent.putExtra(PlayerActivity.EXTRA_EP_INDEX, epIdx);
-        intent.putExtra(PlayerActivity.EXTRA_SERVERS, servers);
-        ImageLoader.clearMemoryCache();
-        YanRepository.trimMemoryCache();
+        intent.putExtra(PlayerActivity.EXTRA_SESSION_TOKEN, sessionToken);
+        if (ascList.size() <= SessionEpisodeStore.SAFE_INTENT_EPISODE_LIMIT) {
+            intent.putExtra(PlayerActivity.EXTRA_EPISODES, ascList);
+            intent.putExtra(PlayerActivity.EXTRA_SERVERS, servers);
+        }
+        ImageLoader.trimToHalf();
+        YanRepository.trimHtmlMemoryCacheOnly();
         startActivity(intent);
     }
 
     private void updateFavoriteUi() {
         boolean fav = store.isFavorite(seriesUrl);
         imgFavorite.setImageResource(fav ? R.drawable.ic_bookmark_filled : R.drawable.ic_bookmark);
-        txtFavorite.setText(fav ? "Đã thích" : "Yêu thích");
+        txtFavorite.setText(fav ? R.string.favorited : R.string.favorite);
     }
 
     private void updateServerPrefUi() {
-        txtServerPref.setText("Nguồn: " + store.getAudioPrefLabel());
+        txtServerPref.setText(getString(R.string.source_pref_label, store.getAudioPrefLabel()));
     }
 
     private void updateAutoDowngradeUi() {

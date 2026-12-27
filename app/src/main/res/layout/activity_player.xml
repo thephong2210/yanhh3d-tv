@@ -2,8 +2,7 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/player_root"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="#000000">
+    android:layout_height="match_parent">
 
     <WebView
         android:id="@+id/player_webview"
@@ -40,30 +39,41 @@
         android:descendantFocusability="blocksDescendants"
         android:visibility="gone" />
 
-    <!-- Subtle feedback pill at top-center so video center stays unobstructed -->
-    <TextView
-        android:id="@+id/txt_seek_feedback"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="34dp"
-        android:background="@drawable/bg_hud_bar"
-        android:paddingHorizontal="20dp"
-        android:paddingVertical="10dp"
-        android:textColor="@color/text_primary"
-        android:textSize="16sp"
-        android:textStyle="bold"
-        android:visibility="gone" />
+    <!-- Loading Overlay sits BELOW HUD and transient feedback/rebuffering overlays -->
+    <LinearLayout
+        android:id="@+id/player_loading"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF050508"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <ProgressBar
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:indeterminateTint="@color/accent_primary" />
+
+        <TextView
+            android:id="@+id/txt_player_status"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/player_connecting"
+            android:textColor="@color/text_primary"
+            android:textSize="15sp" />
+    </LinearLayout>
 
     <!-- TV Player HUD Overlay (Up / Down / Menu toggles) -->
     <FrameLayout
         android:id="@+id/hud_overlay"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:background="#66000000"
+        android:background="@color/overlay_hud_scrim"
         android:clipChildren="false"
         android:clipToPadding="false"
-        android:padding="28dp"
+        android:paddingHorizontal="48dp"
+        android:paddingVertical="28dp"
         android:visibility="gone">
 
         <!-- Top HUD Bar -->
@@ -84,7 +94,7 @@
                 android:layout_height="44dp"
                 android:layout_marginEnd="12dp"
                 android:background="@drawable/bg_cta_secondary"
-                android:contentDescription="Quay lại"
+                android:contentDescription="@string/action_back"
                 android:focusable="true"
                 android:focusableInTouchMode="true"
                 android:gravity="center">
@@ -131,7 +141,7 @@
                 android:paddingHorizontal="8dp"
                 android:paddingVertical="3dp"
                 android:textColor="@color/accent_gold"
-                android:textSize="11sp"
+                android:textSize="12sp"
                 android:textStyle="bold"
                 android:visibility="gone" />
 
@@ -165,9 +175,10 @@
                     android:src="@drawable/ic_skip_intro" />
 
                 <TextView
+                    android:id="@+id/txt_hud_skip_intro"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Bỏ Intro +85s"
+                    android:text="@string/player_skip_intro_default"
                     android:textColor="@color/text_primary"
                     android:textSize="12sp"
                     android:textStyle="bold" />
@@ -194,7 +205,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Tải lại"
+                    android:text="@string/player_reload"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp"
                     android:textStyle="bold" />
@@ -243,10 +254,61 @@
                         android:textSize="14sp"
                         android:textStyle="bold" />
 
+                    <TextView
+                        android:id="@+id/hud_btn_intro_sec"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_cta_secondary"
+                        android:focusable="true"
+                        android:focusableInTouchMode="true"
+                        android:gravity="center"
+                        android:nextFocusDown="@id/rv_hud_drawer"
+                        android:paddingHorizontal="12dp"
+                        android:text="@string/player_intro_sec_default"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/hud_btn_sleep"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_cta_secondary"
+                        android:focusable="true"
+                        android:focusableInTouchMode="true"
+                        android:gravity="center"
+                        android:nextFocusDown="@id/rv_hud_drawer"
+                        android:paddingHorizontal="12dp"
+                        android:text="@string/player_sleep_off"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/hud_btn_audio_boost"
+                        android:layout_width="wrap_content"
+                        android:layout_height="44dp"
+                        android:layout_marginEnd="8dp"
+                        android:background="@drawable/bg_cta_secondary"
+                        android:focusable="true"
+                        android:focusableInTouchMode="true"
+                        android:gravity="center"
+                        android:nextFocusDown="@id/rv_hud_drawer"
+                        android:paddingHorizontal="12dp"
+                        android:text="@string/player_audio_boost_default"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
                     <LinearLayout
                         android:id="@+id/hud_btn_auto_next"
                         android:layout_width="wrap_content"
-                        android:layout_height="48dp"
+                        android:layout_height="44dp"
                         android:layout_marginEnd="8dp"
                         android:background="@drawable/bg_cta_secondary"
                         android:focusable="true"
@@ -254,7 +316,7 @@
                         android:gravity="center"
                         android:nextFocusDown="@id/rv_hud_drawer"
                         android:orientation="horizontal"
-                        android:paddingHorizontal="14dp"
+                        android:paddingHorizontal="12dp"
                         android:visibility="gone">
 
                         <ImageView
@@ -269,27 +331,27 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:textColor="@color/accent_gold"
-                            android:textSize="13sp"
+                            android:textSize="12sp"
                             android:textStyle="bold" />
                     </LinearLayout>
 
                     <LinearLayout
                         android:id="@+id/hud_btn_auto_smooth"
                         android:layout_width="wrap_content"
-                        android:layout_height="48dp"
+                        android:layout_height="44dp"
                         android:background="@drawable/bg_cta_secondary"
                         android:focusable="true"
                         android:focusableInTouchMode="true"
                         android:gravity="center"
                         android:nextFocusDown="@id/rv_hud_drawer"
                         android:orientation="horizontal"
-                        android:paddingHorizontal="14dp"
+                        android:paddingHorizontal="12dp"
                         android:visibility="gone">
 
                         <ImageView
                             android:layout_width="18dp"
                             android:layout_height="18dp"
-                            android:layout_marginEnd="8dp"
+                            android:layout_marginEnd="6dp"
                             android:contentDescription="@null"
                             android:src="@drawable/ic_auto_smooth" />
 
@@ -298,7 +360,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:textColor="@color/accent_gold"
-                            android:textSize="14sp"
+                            android:textSize="12sp"
                             android:textStyle="bold" />
                     </LinearLayout>
                 </LinearLayout>
@@ -330,7 +392,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:minWidth="56dp"
-                    android:text="00:00"
+                    android:text="@string/player_time_zero"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp"
                     android:textStyle="bold" />
@@ -355,7 +417,7 @@
                     android:layout_height="wrap_content"
                     android:gravity="end"
                     android:minWidth="56dp"
-                    android:text="00:00"
+                    android:text="@string/player_time_zero"
                     android:textColor="@color/text_secondary"
                     android:textSize="13sp"
                     android:textStyle="bold" />
@@ -393,7 +455,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Tập trước"
+                    android:text="@string/player_prev_ep"
                     android:textColor="@color/text_primary"
                     android:textSize="12sp"
                     android:textStyle="bold" />
@@ -405,7 +467,7 @@
                 android:layout_height="44dp"
                 android:layout_marginEnd="8dp"
                 android:background="@drawable/bg_cta_secondary"
-                android:contentDescription="Tua lùi 10 giây"
+                android:contentDescription="@string/player_seek_back_desc"
                 android:focusable="true"
                 android:focusableInTouchMode="true"
                 android:gravity="center">
@@ -442,7 +504,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:maxLines="1"
-                    android:text="Phát/Dừng"
+                    android:text="@string/player_play_pause_label"
                     android:textColor="@color/text_primary"
                     android:textSize="12sp"
                     android:textStyle="bold" />
@@ -454,7 +516,7 @@
                 android:layout_height="44dp"
                 android:layout_marginEnd="8dp"
                 android:background="@drawable/bg_cta_secondary"
-                android:contentDescription="Tua tới 10 giây"
+                android:contentDescription="@string/player_seek_fwd_desc"
                 android:focusable="true"
                 android:focusableInTouchMode="true"
                 android:gravity="center">
@@ -481,7 +543,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Tập sau"
+                    android:text="@string/player_next_ep"
                     android:textColor="@color/text_primary"
                     android:textSize="12sp"
                     android:textStyle="bold" />
@@ -509,7 +571,7 @@
                 android:focusableInTouchMode="true"
                 android:gravity="center"
                 android:paddingHorizontal="12dp"
-                android:text="1.0x"
+                android:text="@string/player_speed_default"
                 android:textColor="@color/text_primary"
                 android:textSize="12sp"
                 android:textStyle="bold"
@@ -525,7 +587,7 @@
                 android:focusableInTouchMode="true"
                 android:gravity="center"
                 android:paddingHorizontal="12dp"
-                android:text="Vừa khung"
+                android:text="@string/player_fit_default"
                 android:textColor="@color/text_primary"
                 android:textSize="12sp"
                 android:textStyle="bold"
@@ -541,7 +603,7 @@
                 android:focusableInTouchMode="true"
                 android:gravity="center"
                 android:paddingHorizontal="12dp"
-                android:text="Chọn tập"
+                android:text="@string/player_pick_ep"
                 android:textColor="@color/text_primary"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -556,7 +618,7 @@
                 android:gravity="center"
                 android:maxLines="1"
                 android:paddingHorizontal="12dp"
-                android:text="Server / 4K"
+                android:text="@string/player_pick_server_label"
                 android:textColor="@color/accent_gold"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -564,29 +626,50 @@
         </LinearLayout>
     </FrameLayout>
 
-    <!-- Loading Overlay -->
+    <!-- Subtle feedback pill at top-center (above loading & HUD overlays) -->
+    <TextView
+        android:id="@+id/txt_seek_feedback"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="34dp"
+        android:accessibilityLiveRegion="polite"
+        android:background="@drawable/bg_hud_bar"
+        android:paddingHorizontal="20dp"
+        android:paddingVertical="10dp"
+        android:textColor="@color/text_primary"
+        android:textSize="16sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
+    <!-- Non-blocking mid-playback rebuffering indicator (above loading & HUD overlays) -->
     <LinearLayout
-        android:id="@+id/player_loading"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:background="#E6000000"
-        android:gravity="center"
-        android:orientation="vertical"
+        android:id="@+id/player_rebuffering"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="@drawable/bg_hud_bar"
+        android:clickable="false"
+        android:focusable="false"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="18dp"
+        android:paddingVertical="12dp"
         android:visibility="gone">
 
         <ProgressBar
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:indeterminateTint="@color/accent_primary" />
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:indeterminateTint="@color/accent_primary_focus" />
 
         <TextView
-            android:id="@+id/txt_player_status"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="Đang kết nối nguồn phát..."
+            android:layout_marginStart="10dp"
+            android:text="@string/player_rebuffering"
             android:textColor="@color/text_primary"
-            android:textSize="15sp" />
+            android:textSize="14sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <!-- Non-blocking auto-downgrade status banner -->
@@ -595,8 +678,9 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
-        android:layout_marginHorizontal="32dp"
+        android:layout_marginHorizontal="48dp"
         android:layout_marginTop="92dp"
+        android:accessibilityLiveRegion="polite"
         android:background="@drawable/bg_hud_bar"
         android:clickable="false"
         android:focusable="false"
@@ -613,8 +697,8 @@
         android:layout_width="340dp"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|end"
-        android:layout_marginEnd="32dp"
-        android:layout_marginBottom="32dp"
+        android:layout_marginEnd="48dp"
+        android:layout_marginBottom="28dp"
         android:background="@drawable/bg_next_ep_card"
         android:clipChildren="false"
         android:clipToPadding="false"
@@ -625,9 +709,9 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="TẬP TIẾP THEO"
+            android:text="@string/player_next_ep_label"
             android:textColor="@color/accent_gold"
-            android:textSize="11sp"
+            android:textSize="12sp"
             android:textStyle="bold" />
 
         <TextView
@@ -667,7 +751,7 @@
                 android:focusable="true"
                 android:focusableInTouchMode="true"
                 android:gravity="center"
-                android:text="Xem ngay"
+                android:text="@string/watch_now"
                 android:textColor="@color/text_primary"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -680,7 +764,7 @@
                 android:focusable="true"
                 android:focusableInTouchMode="true"
                 android:gravity="center"
-                android:text="Hủy"
+                android:text="@string/player_cancel"
                 android:textColor="@color/text_primary"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -702,6 +786,7 @@
             android:id="@+id/txt_player_error"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:accessibilityLiveRegion="polite"
             android:gravity="center"
             android:textColor="@color/text_primary"
             android:textSize="16sp" />
@@ -737,7 +822,7 @@
                 android:focusable="true"
                 android:focusableInTouchMode="true"
                 android:gravity="center"
-                android:text="Đổi Server"
+                android:text="@string/player_switch_server"
                 android:textColor="@color/accent_gold"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -750,7 +835,7 @@
                 android:focusable="true"
                 android:focusableInTouchMode="true"
                 android:gravity="center"
-                android:text="Quay lại"
+                android:text="@string/action_back"
                 android:textColor="@color/text_primary"
                 android:textSize="14sp"
                 android:textStyle="bold" />

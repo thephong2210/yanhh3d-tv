@@ -6,19 +6,25 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.KeyEvent;
 import android.view.View;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import androidx.annotation.Nullable;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.recyclerview.widget.SimpleItemAnimator;
 
 import com.yanhh3d.tv.R;
+import com.yanhh3d.tv.data.RequestHandle;
 import com.yanhh3d.tv.data.WatchStore;
+import com.yanhh3d.tv.data.YanParser;
 import com.yanhh3d.tv.data.YanRepository;
 import com.yanhh3d.tv.model.CategoryOption;
 import com.yanhh3d.tv.model.HomeData;
@@ -27,9 +33,14 @@ import com.yanhh3d.tv.model.WatchHistoryItem;
 import com.yanhh3d.tv.util.ImageLoader;
 import com.yanhh3d.tv.util.UiUtils;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -39,24 +50,25 @@ public class MainActivity extends AppCompatActivity {
     private WatchStore store;
 
     private TextView tabHome, tabSchedule, tabRankings, tabCategories, tabLibrary;
-    private TextView btnAudioPref, txtTopClock, txtToastHint;
-    private View btnSearch;
+    private TextView btnAudioPref, txtTopClock, txtToastHint, txtOfflineBanner;
+    private View btnSearch, btnSettings;
 
     private ScrollView homeScroll;
     private View heroCard;
     private ImageView heroPosterBg, heroPoster;
     private TextView heroBadge, heroTitle, heroSubtitle, heroPlayText;
+    private ProgressBar heroProgress;
     private LinearLayout heroDots;
     private LinearLayout sectionHistory;
     private TextView lblHomeSchedule, lblHomeTop;
     private RecyclerView rvHomeHistory, rvHomeUpdated, rvHomeSchedule, rvHomeTop;
 
-    private LinearLayout browseContainer;
+    private View browseContainer;
     private RecyclerView rvFilterPills, rvBrowseGrid;
     private TextView txtBrowseEmpty, btnLoadMore;
 
     private View loadingView, errorView;
-    private TextView txtError, btnRetry;
+    private TextView txtError, btnRetry, btnErrorOfflineLib;
 
     private MovieCardAdapter homeHistoryAdapter, homeUpdatedAdapter, homeScheduleAdapter, browseAdapter;
     private RankCardAdapter homeTopAdapter;
@@ -65,21 +77,39 @@ public class MainActivity extends AppCompatActivity {
     private static final int MAX_HERO_SLIDES = 5;
     private static final long HERO_ROTATE_INTERVAL_MS = 8000L;
     private static final long CLOCK_INTERVAL_MS = 30_000L;
+    private static final String BACKUP_FILENAME = "yanhh3d_backup.json";
 
     private TabMode currentTab = TabMode.HOME;
     private HomeData cachedHome;
+    private boolean homeFromOfflineCache = false;
     private final List<MovieItem> heroSlides = new ArrayList<>();
     private int heroIndex = 0;
     private MovieItem currentHero;
-    private String activeCategoryUrl = YanRepository.CATEGORIES.get(0).url;
+    private String activeCategoryUrl = YanRepository.getDynamicCategories().get(0).url;
     private int currentPage = 1;
     private boolean hasNextPage = false;
     private int libraryMode = 0;
     private int tabRequestToken = 0;
+    private RequestHandle activeRequestHandle;
+    private View lastFocusedBeforeOverlay;
+    private long lastBackHomeMs = 0L;
 
+    private final ExecutorService backupExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "BackupIO");
+        t.setDaemon(true);
+        return t;
+    });
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Runnable hideToastTask = () -> {
-        if (txtToastHint != null) txtToastHint.setVisibility(View.GONE);
+        if (txtToastHint == null) return;
+        if (UiUtils.isReducedMotion(this)) {
+            txtToastHint.setVisibility(View.GONE);
+        } else {
+            txtToastHint.animate().alpha(0f).translationY(UiUtils.dp(this, 8)).setDuration(160L)
+                    .withEndAction(() -> {
+                        if (txtToastHint != null) txtToastHint.setVisibility(View.GONE);
+                    }).start();
+        }
     };
     private final Runnable clockTask = new Runnable() {
         @Override
@@ -109,7 +139,8 @@ public class MainActivity extends AppCompatActivity {
         setContentView(R.layout.activity_main);
 
         repo = YanRepository.getInstance();
-        store = new WatchStore(this);
+        store = WatchStore.getInstance(this);
+        activeCategoryUrl = YanRepository.getDynamicCategories().get(0).url;
 
         bindViews();
         setupRecyclerViews();
@@ -121,6 +152,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        UiUtils.refreshReducedMotion(this);
         updateAudioPrefLabel();
         updateClock();
         uiHandler.removeCallbacks(clockTask);
@@ -145,7 +177,12 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (activeRequestHandle != null) {
+            activeRequestHandle.cancel();
+            activeRequestHandle = null;
+        }
         uiHandler.removeCallbacksAndMessages(null);
+        backupExecutor.shutdownNow();
         super.onDestroy();
     }
 
@@ -157,8 +194,10 @@ public class MainActivity extends AppCompatActivity {
         tabLibrary = findViewById(R.id.tab_library);
         btnAudioPref = findViewById(R.id.btn_audio_pref);
         btnSearch = findViewById(R.id.btn_search);
+        btnSettings = findViewById(R.id.btn_settings);
         txtTopClock = findViewById(R.id.txt_top_clock);
         txtToastHint = findViewById(R.id.txt_toast_hint);
+        txtOfflineBanner = findViewById(R.id.txt_offline_banner);
 
         homeScroll = findViewById(R.id.home_scroll);
         heroCard = findViewById(R.id.hero_card);
@@ -168,6 +207,7 @@ public class MainActivity extends AppCompatActivity {
         heroTitle = findViewById(R.id.hero_title);
         heroSubtitle = findViewById(R.id.hero_subtitle);
         heroPlayText = findViewById(R.id.hero_play_text);
+        heroProgress = findViewById(R.id.hero_progress);
         heroDots = findViewById(R.id.hero_dots);
         heroPoster.setClipToOutline(true);
         sectionHistory = findViewById(R.id.section_history);
@@ -188,6 +228,20 @@ public class MainActivity extends AppCompatActivity {
         errorView = findViewById(R.id.error_view);
         txtError = findViewById(R.id.txt_error);
         btnRetry = findViewById(R.id.btn_retry);
+        btnErrorOfflineLib = findViewById(R.id.btn_error_offline_lib);
+    }
+
+    private static void disableChangeAnimations(RecyclerView rv) {
+        if (rv != null && rv.getItemAnimator() instanceof SimpleItemAnimator) {
+            ((SimpleItemAnimator) rv.getItemAnimator()).setSupportsChangeAnimations(false);
+        }
+    }
+
+    private int computeGridSpanCount() {
+        float dpWidth = getResources().getDisplayMetrics().widthPixels
+                / getResources().getDisplayMetrics().density;
+        float availDp = Math.max(320f, dpWidth - 108f);
+        return Math.max(3, Math.min(7, (int) Math.floor(availDp / 160f)));
     }
 
     private void setupRecyclerViews() {
@@ -195,61 +249,91 @@ public class MainActivity extends AppCompatActivity {
 
         homeHistoryAdapter = new MovieCardAdapter(openMovie);
         homeHistoryAdapter.setOnMovieLongClickListener(item -> {
+            boolean wasLast = homeHistoryAdapter.getItemCount() <= 1;
+            if (wasLast && heroCard != null) {
+                heroCard.requestFocus();
+            }
             store.removeHistory(item.url);
             refreshHistorySection();
             showToast("Đã xóa \"" + item.title + "\" khỏi lịch sử");
+            return true;
         });
         homeUpdatedAdapter = new MovieCardAdapter(openMovie);
         homeScheduleAdapter = new MovieCardAdapter(openMovie);
         homeTopAdapter = new RankCardAdapter(openMovie);
+
         browseAdapter = new MovieCardAdapter(openMovie);
+        browseAdapter.setFillParentWidth(true);
         browseAdapter.setOnMovieLongClickListener(item -> {
             if (currentTab == TabMode.LIBRARY && libraryMode == 0) {
+                boolean wasLast = browseAdapter.getItemCount() <= 1;
+                if (wasLast) tabLibrary.requestFocus();
                 store.removeHistory(item.url);
                 loadLibraryTab();
                 showToast("Đã xóa \"" + item.title + "\" khỏi lịch sử");
+                return true;
             } else if (currentTab == TabMode.LIBRARY && libraryMode == 1) {
+                boolean wasLast = browseAdapter.getItemCount() <= 1;
+                if (wasLast) tabLibrary.requestFocus();
                 store.toggleFavorite(item);
                 loadLibraryTab();
                 showToast("Đã bỏ yêu thích \"" + item.title + "\"");
+                return true;
             }
+            return false;
         });
+
+        RecyclerView.RecycledViewPool sharedCardPool = new RecyclerView.RecycledViewPool();
+        sharedCardPool.setMaxRecycledViews(0, 14);
 
         rvHomeHistory.setLayoutManager(new LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false));
         rvHomeHistory.setAdapter(homeHistoryAdapter);
-
-        RecyclerView.RecycledViewPool sharedCardPool = new RecyclerView.RecycledViewPool();
-        sharedCardPool.setMaxRecycledViews(0, 12);
         rvHomeHistory.setRecycledViewPool(sharedCardPool);
+        disableChangeAnimations(rvHomeHistory);
 
         rvHomeUpdated.setLayoutManager(new LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false));
         rvHomeUpdated.setAdapter(homeUpdatedAdapter);
         rvHomeUpdated.setRecycledViewPool(sharedCardPool);
+        disableChangeAnimations(rvHomeUpdated);
 
         rvHomeSchedule.setLayoutManager(new LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false));
         rvHomeSchedule.setAdapter(homeScheduleAdapter);
         rvHomeSchedule.setRecycledViewPool(sharedCardPool);
+        disableChangeAnimations(rvHomeSchedule);
 
         rvHomeTop.setLayoutManager(new LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false));
         rvHomeTop.setAdapter(homeTopAdapter);
+        disableChangeAnimations(rvHomeTop);
 
         rvFilterPills.setLayoutManager(new LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false));
-        filterPillAdapter = new PillAdapter((item, pos) -> {
+        disableChangeAnimations(rvFilterPills);
+        filterPillAdapter = new PillAdapter((pos, item) -> {
             if (pos < 0) return;
             if (currentTab == TabMode.SCHEDULE) {
                 loadScheduleDay(item.id);
             } else if (currentTab == TabMode.CATEGORIES) {
-                if (pos < YanRepository.CATEGORIES.size()) {
-                    CategoryOption cat = YanRepository.CATEGORIES.get(pos);
+                List<CategoryOption> cats = YanRepository.getDynamicCategories();
+                if (pos < cats.size()) {
+                    CategoryOption cat = cats.get(pos);
                     activeCategoryUrl = cat.url;
                     currentPage = 1;
                     loadCategory(activeCategoryUrl, 1, false);
                 }
             } else if (currentTab == TabMode.LIBRARY) {
                 if ("clear_history".equals(item.id)) {
-                    store.clearHistory();
-                    showToast("Đã xóa toàn bộ lịch sử xem");
-                    loadLibraryTab();
+                    filterPillAdapter.setSelectedIndex(libraryMode);
+                    new AlertDialog.Builder(this, R.style.Theme_YanTV_Dialog)
+                            .setTitle("Xóa toàn bộ lịch sử xem?")
+                            .setMessage("Thao tác này sẽ xóa toàn bộ danh sách phim đang xem dở.")
+                            .setPositiveButton("Xóa tất cả", (d, w) -> {
+                                tabLibrary.requestFocus();
+                                store.clearHistory();
+                                showToast("Đã xóa toàn bộ lịch sử xem");
+                                loadLibraryTab();
+                            })
+                            .setNegativeButton("Hủy", (d, w) -> filterPillAdapter.setSelectedIndex(libraryMode))
+                            .setOnCancelListener(d -> filterPillAdapter.setSelectedIndex(libraryMode))
+                            .show();
                 } else {
                     libraryMode = pos == 1 ? 1 : 0;
                     showLibraryMode(libraryMode);
@@ -258,8 +342,9 @@ public class MainActivity extends AppCompatActivity {
         });
         rvFilterPills.setAdapter(filterPillAdapter);
 
-        rvBrowseGrid.setLayoutManager(new GridLayoutManager(this, 5));
+        rvBrowseGrid.setLayoutManager(new GridLayoutManager(this, computeGridSpanCount()));
         rvBrowseGrid.setAdapter(browseAdapter);
+        disableChangeAnimations(rvBrowseGrid);
     }
 
     private void setupListeners() {
@@ -276,6 +361,9 @@ public class MainActivity extends AppCompatActivity {
         });
 
         btnSearch.setOnClickListener(v -> startActivity(new Intent(this, SearchActivity.class)));
+        if (btnSettings != null) {
+            btnSettings.setOnClickListener(v -> showSettingsDialog());
+        }
 
         heroCard.setClipToOutline(true);
         heroCard.setOnClickListener(v -> {
@@ -284,7 +372,7 @@ public class MainActivity extends AppCompatActivity {
             }
         });
         heroCard.setOnFocusChangeListener((v, hasFocus) -> {
-            UiUtils.applyFocusScale(v, hasFocus, 1.015f);
+            UiUtils.applyFocusScale(v, hasFocus, 1.015f, 8f);
             if (hasFocus) {
                 uiHandler.removeCallbacks(heroRotateTask);
             } else {
@@ -311,11 +399,246 @@ public class MainActivity extends AppCompatActivity {
         });
 
         btnRetry.setOnClickListener(v -> reloadCurrentTab());
-
-        View[] focusables = {tabHome, tabSchedule, tabRankings, tabCategories, tabLibrary, btnAudioPref, btnSearch, btnLoadMore, btnRetry};
-        for (View fv : focusables) {
-            fv.setOnFocusChangeListener((v, hasFocus) -> UiUtils.applyFocusScale(v, hasFocus, 1.04f));
+        if (btnErrorOfflineLib != null) {
+            btnErrorOfflineLib.setOnClickListener(v -> {
+                switchTab(TabMode.LIBRARY);
+                tabLibrary.requestFocus();
+            });
         }
+
+        View[] focusables = {tabHome, tabSchedule, tabRankings, tabCategories, tabLibrary,
+                btnAudioPref, btnSearch, btnSettings, btnLoadMore, btnRetry, btnErrorOfflineLib};
+        for (View fv : focusables) {
+            if (fv == null) continue;
+            fv.setOnFocusChangeListener((v, hasFocus) -> UiUtils.applyFocusScale(v, hasFocus, 1.04f, 4f));
+        }
+    }
+
+    private void showSettingsDialog() {
+        String[] options = {
+                "Nguồn ưu tiên: " + store.getAudioPrefLabel(),
+                store.getAutoNextLabel(),
+                store.getAutoDowngradeLabel(),
+                WatchStore.formatAudioBoostLabel(store.getAudioBoostDb()),
+                "Tên miền nguồn: " + YanParser.getBaseUrl(),
+                "Kiểm tra tốc độ máy chủ & trạng thái",
+                "Xóa bộ nhớ đệm (" + formatCacheSize(repo.getDiskCacheSizeBytes()) + ")",
+                "Sao lưu lịch sử & yêu thích",
+                "Khôi phục bản sao lưu"
+        };
+        new AlertDialog.Builder(this, R.style.Theme_YanTV_Dialog)
+                .setTitle("Cài đặt & Chẩn đoán YanHH3D TV v2.0")
+                .setItems(options, (dialog, which) -> {
+                    switch (which) {
+                        case 0:
+                            store.cycleAudioQualityPreference();
+                            updateAudioPrefLabel();
+                            showToast("Nguồn ưu tiên: " + store.getAudioPrefLabel());
+                            break;
+                        case 1:
+                            store.toggleAutoNextEpisode();
+                            showToast(store.getAutoNextLabel());
+                            break;
+                        case 2:
+                            store.toggleAutoDowngradeOnLag();
+                            showToast(store.getAutoDowngradeLabel());
+                            break;
+                        case 3:
+                            int db = store.cycleAudioBoostDb();
+                            showToast(WatchStore.formatAudioBoostLabel(db));
+                            break;
+                        case 4:
+                            showMirrorUrlDialog();
+                            break;
+                        case 5:
+                            runDiagnosticsPing();
+                            break;
+                        case 6:
+                            ImageLoader.clearMemoryCache();
+                            repo.clearAllCaches();
+                            showToast("Đã dọn bộ nhớ đệm hình ảnh & trang");
+                            break;
+                        case 7:
+                            exportBackup();
+                            break;
+                        case 8:
+                            importBackup();
+                            break;
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    private void showMirrorUrlDialog() {
+        EditText input = new EditText(this);
+        input.setText(YanParser.getBaseUrl());
+        input.setHint("https://yanhh3d.ee");
+        input.setTextColor(getResources().getColor(R.color.text_primary, getTheme()));
+        input.setHintTextColor(getResources().getColor(R.color.text_secondary, getTheme()));
+        int pad = UiUtils.dp(this, 18);
+        input.setPadding(pad, pad, pad, pad);
+        new AlertDialog.Builder(this, R.style.Theme_YanTV_Dialog)
+                .setTitle("Đổi tên miền nguồn phim")
+                .setMessage("Nhập tên miền dự phòng nếu nhà mạng chặn tên miền mặc định.")
+                .setView(input)
+                .setPositiveButton("Lưu & tải lại", (d, w) -> {
+                    String val = input.getText().toString().trim();
+                    if (!val.isEmpty() && WatchStore.sanitizeBaseUrl(val).isEmpty()) {
+                        showToast("Tên miền không hợp lệ (ví dụ: https://yanhh3d.ee)");
+                        return;
+                    }
+                    store.setCustomBaseUrl(val);
+                    YanParser.setBaseUrl(store.getCustomBaseUrl());
+                    YanRepository.trimHtmlMemoryCacheOnly();
+                    repo.clearHomeSnapshot();
+                    cachedHome = null;
+                    activeCategoryUrl = YanRepository.getDynamicCategories().get(0).url;
+                    showToast("Đã đặt nguồn: " + YanParser.getBaseUrl());
+                    reloadCurrentTab();
+                })
+                .setNeutralButton("Mặc định", (d, w) -> {
+                    store.setCustomBaseUrl("");
+                    YanParser.setBaseUrl(YanParser.BASE_URL);
+                    YanRepository.trimHtmlMemoryCacheOnly();
+                    repo.clearHomeSnapshot();
+                    cachedHome = null;
+                    activeCategoryUrl = YanRepository.getDynamicCategories().get(0).url;
+                    showToast("Đã khôi phục nguồn mặc định");
+                    reloadCurrentTab();
+                })
+                .setNegativeButton("Hủy", null)
+                .show();
+    }
+
+    private void runDiagnosticsPing() {
+        showToast("Đang đo tốc độ máy chủ...");
+        repo.pingSource(new YanRepository.Callback<String>() {
+            @Override
+            public void onSuccess(String pingResult) {
+                if (isFinishing() || isDestroyed()) return;
+                String msg = "Phản hồi: " + pingResult
+                        + "\nBộ nhớ đệm đĩa: " + formatCacheSize(repo.getDiskCacheSizeBytes())
+                        + "\n\nTrạng thái server video:\n" + repo.getHealthTracker().formatSummary();
+                new AlertDialog.Builder(MainActivity.this, R.style.Theme_YanTV_Dialog)
+                        .setTitle("Chẩn đoán kết nối")
+                        .setMessage(msg)
+                        .setPositiveButton("Đóng", null)
+                        .show();
+            }
+
+            @Override
+            public void onError(String message) {
+                if (isFinishing() || isDestroyed()) return;
+                new AlertDialog.Builder(MainActivity.this, R.style.Theme_YanTV_Dialog)
+                        .setTitle("Lỗi kết nối nguồn")
+                        .setMessage(message + "\n\nThử đổi tên miền dự phòng trong Cài đặt.")
+                        .setPositiveButton("Đóng", null)
+                        .show();
+            }
+        });
+    }
+
+    private File getBackupFile() {
+        File ext = getExternalFilesDir(null);
+        return new File(ext != null ? ext : getFilesDir(), BACKUP_FILENAME);
+    }
+
+    private boolean runBackupTask(Runnable task) {
+        if (isFinishing() || isDestroyed() || backupExecutor.isShutdown()) {
+            return false;
+        }
+        try {
+            backupExecutor.execute(task);
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
+    }
+
+    private void exportBackup() {
+        showToast("Đang tạo bản sao lưu...");
+        if (!runBackupTask(() -> {
+            try {
+                WatchStore.BackupSnapshot snapshot = store.exportBackupSnapshot();
+                WatchStore.writeBackupFileAtomically(getBackupFile(), snapshot.json);
+                uiHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showToast("Đã sao lưu " + snapshot.historyCount + " lịch sử & " + snapshot.favoriteCount + " yêu thích");
+                    }
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showToast("Không lưu được bản sao lưu: " + e.getMessage());
+                    }
+                });
+            }
+        })) {
+            showToast("Không thể thực hiện sao lưu lúc này");
+        }
+    }
+
+    private void importBackup() {
+        File f = getBackupFile();
+        if (!f.exists()) {
+            showToast("Chưa có file sao lưu (" + BACKUP_FILENAME + ")");
+            return;
+        }
+        showToast("Đang khôi phục bản sao lưu...");
+        final String prevBase = YanParser.getBaseUrl();
+        if (!runBackupTask(() -> {
+            try {
+                String json = WatchStore.readBackupFileBounded(f, WatchStore.MAX_BACKUP_BYTES);
+                WatchStore.ImportResult importResult = store.importBackupDetailed(json);
+                int restored = importResult.restoredCount;
+                String newBase = store.getCustomBaseUrl();
+                if (importResult.isSuccess()) {
+                    YanParser.setBaseUrl(newBase.isEmpty() ? YanParser.BASE_URL : newBase);
+                }
+                boolean baseChanged = importResult.isSuccess() && !prevBase.equals(YanParser.getBaseUrl());
+                uiHandler.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (importResult.isSuccess()) {
+                        updateAudioPrefLabel();
+                        refreshHistorySection();
+                        if (currentHero != null) updateHeroCta();
+                        if (currentTab == TabMode.LIBRARY) loadLibraryTab();
+                        if (baseChanged) {
+                            YanRepository.trimHtmlMemoryCacheOnly();
+                            repo.clearHomeSnapshot();
+                            cachedHome = null;
+                            activeCategoryUrl = YanRepository.getDynamicCategories().get(0).url;
+                            reloadCurrentTab();
+                        }
+                        showToast("Đã khôi phục " + restored + " mục thành công!");
+                    } else if (importResult.status == WatchStore.ImportStatus.TIMEOUT) {
+                        showToast("Ghi dữ liệu khôi phục quá thời gian chờ, hãy thử lại");
+                    } else if (importResult.status == WatchStore.ImportStatus.INTERRUPTED) {
+                        showToast("Quá trình khôi phục bị gián đoạn");
+                    } else if (importResult.status == WatchStore.ImportStatus.IO_FAILURE) {
+                        showToast("Không ghi được dữ liệu khôi phục (kiểm tra bộ nhớ TV)");
+                    } else {
+                        showToast("File sao lưu không hợp lệ");
+                    }
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showToast("Lỗi khôi phục: " + e.getMessage());
+                    }
+                });
+            }
+        })) {
+            showToast("Không thể khôi phục sao lưu lúc này");
+        }
+    }
+
+    private static String formatCacheSize(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        double mb = bytes / (1024.0 * 1024.0);
+        if (mb >= 1.0) return String.format(Locale.US, "%.1f MB", mb);
+        return String.format(Locale.US, "%.0f KB", bytes / 1024.0);
     }
 
     private void updateAudioPrefLabel() {
@@ -331,9 +654,18 @@ public class MainActivity extends AppCompatActivity {
     private void showToast(String msg) {
         if (txtToastHint == null) return;
         uiHandler.removeCallbacks(hideToastTask);
+        txtToastHint.animate().cancel();
         txtToastHint.setText(msg);
         txtToastHint.setVisibility(View.VISIBLE);
-        uiHandler.postDelayed(hideToastTask, 2200L);
+        if (UiUtils.isReducedMotion(this)) {
+            txtToastHint.setAlpha(1f);
+            txtToastHint.setTranslationY(0f);
+        } else {
+            txtToastHint.setAlpha(0f);
+            txtToastHint.setTranslationY(UiUtils.dp(this, 8));
+            txtToastHint.animate().alpha(1f).translationY(0f).setDuration(180L).start();
+        }
+        uiHandler.postDelayed(hideToastTask, 2400L);
     }
 
     private void scheduleHeroRotation() {
@@ -358,8 +690,10 @@ public class MainActivity extends AppCompatActivity {
         currentHero = heroSlides.get(index);
         heroTitle.setText(currentHero.title);
         heroBadge.setText(currentHero.badge.isEmpty() ? "YanHH3D 4K" : currentHero.badge);
-        ImageLoader.getInstance().load(heroPoster, currentHero.posterUrl);
-        ImageLoader.getInstance().load(heroPosterBg, currentHero.posterUrl);
+        heroCard.setContentDescription(currentHero.title + ", " + heroBadge.getText()
+                + ". Nhấn trái hoặc phải để đổi phim nổi bật.");
+        ImageLoader.getInstance().load(heroPoster, currentHero.posterUrl, 360);
+        ImageLoader.getInstance().load(heroPosterBg, currentHero.posterUrl, 720);
         updateHeroCta();
         renderHeroDots(index);
 
@@ -375,16 +709,27 @@ public class MainActivity extends AppCompatActivity {
         if (currentHero == null || heroPlayText == null) return;
         WatchHistoryItem hist = store.findHistoryForSeries(currentHero.url);
         if (hist != null && !hist.epTitle.isEmpty()) {
-            heroPlayText.setText("Xem tiếp " + hist.epTitle);
+            heroPlayText.setText(getString(R.string.watch_continue_ep, hist.epTitle));
         } else {
             heroPlayText.setText(R.string.watch_now);
         }
+        if (heroProgress != null) {
+            int permille = hist != null ? hist.getProgressPermille() : 0;
+            if (permille > 0) {
+                heroProgress.setVisibility(View.VISIBLE);
+                heroProgress.setProgress(permille);
+            } else {
+                heroProgress.setVisibility(View.GONE);
+            }
+        }
         if (heroSubtitle != null) {
             if (heroSlides.size() > 1) {
-                heroSubtitle.setText("◀ ▶ Đổi phim nổi bật (" + (heroIndex + 1) + "/" + heroSlides.size()
-                        + ")  •  Nhấn OK để xem thông tin & chọn tập");
+                heroSubtitle.setText(getString(
+                        R.string.hero_subtitle_carousel,
+                        heroIndex + 1,
+                        heroSlides.size()));
             } else {
-                heroSubtitle.setText("Nhấn OK để xem thông tin & chọn tập nhanh");
+                heroSubtitle.setText(R.string.hero_subtitle_single);
             }
         }
     }
@@ -407,7 +752,15 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private void cancelActiveRequest() {
+        if (activeRequestHandle != null) {
+            activeRequestHandle.cancel();
+            activeRequestHandle = null;
+        }
+    }
+
     private void switchTab(TabMode mode) {
+        cancelActiveRequest();
         currentTab = mode;
         tabRequestToken++;
         tabHome.setSelected(mode == TabMode.HOME);
@@ -416,17 +769,23 @@ public class MainActivity extends AppCompatActivity {
         tabCategories.setSelected(mode == TabMode.CATEGORIES);
         tabLibrary.setSelected(mode == TabMode.LIBRARY);
 
-        hideOverlays();
+        hideOverlays(false);
 
         if (mode == TabMode.HOME) {
             homeScroll.setVisibility(View.VISIBLE);
             browseContainer.setVisibility(View.GONE);
+            if (txtOfflineBanner != null) {
+                txtOfflineBanner.setVisibility(homeFromOfflineCache ? View.VISIBLE : View.GONE);
+            }
             if (cachedHome == null) {
                 loadHomeData(false);
             } else {
                 bindHomeData(cachedHome);
             }
         } else {
+            if (txtOfflineBanner != null) {
+                txtOfflineBanner.setVisibility(View.GONE);
+            }
             uiHandler.removeCallbacks(heroRotateTask);
             homeScroll.setVisibility(View.GONE);
             browseContainer.setVisibility(View.VISIBLE);
@@ -454,15 +813,20 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void loadHomeData(boolean forceRefresh) {
+        cancelActiveRequest();
         final int token = ++tabRequestToken;
         showLoading();
-        repo.loadHome(forceRefresh, new YanRepository.Callback<HomeData>() {
+        activeRequestHandle = repo.loadHomeWithSource(forceRefresh, new YanRepository.HomeCallback() {
             @Override
-            public void onSuccess(HomeData result) {
+            public void onResult(HomeData result, boolean fromOfflineCache) {
                 if (token != tabRequestToken || currentTab != TabMode.HOME || isFinishing() || isDestroyed()) return;
-                hideOverlays();
+                homeFromOfflineCache = fromOfflineCache;
+                if (txtOfflineBanner != null) {
+                    txtOfflineBanner.setVisibility(fromOfflineCache ? View.VISIBLE : View.GONE);
+                }
                 cachedHome = result;
                 bindHomeData(result);
+                hideOverlays(true);
             }
 
             @Override
@@ -529,17 +893,18 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void loadScheduleDay(String dayId) {
+        cancelActiveRequest();
         final int token = ++tabRequestToken;
         showLoading();
         txtBrowseEmpty.setVisibility(View.GONE);
-        repo.loadScheduleDay(dayId, new YanRepository.Callback<List<MovieItem>>() {
+        activeRequestHandle = repo.loadScheduleDay(dayId, new YanRepository.Callback<List<MovieItem>>() {
             @Override
             public void onSuccess(List<MovieItem> result) {
                 if (token != tabRequestToken || currentTab != TabMode.SCHEDULE || isFinishing() || isDestroyed()) return;
-                hideOverlays();
                 browseAdapter.submitList(result);
-                txtBrowseEmpty.setText("Không có lịch chiếu cho ngày này.");
+                txtBrowseEmpty.setText(R.string.empty_schedule_day);
                 txtBrowseEmpty.setVisibility(result.isEmpty() ? View.VISIBLE : View.GONE);
+                hideOverlays(true);
             }
 
             @Override
@@ -552,32 +917,30 @@ public class MainActivity extends AppCompatActivity {
 
     private void loadRankingsTab() {
         rvFilterPills.setVisibility(View.GONE);
-        activeCategoryUrl = YanParserUrlRankings();
+        activeCategoryUrl = YanRepository.getDynamicCategories().get(1).url;
         currentPage = 1;
         loadCategory(activeCategoryUrl, 1, false);
     }
 
-    private String YanParserUrlRankings() {
-        return YanRepository.CATEGORIES.get(1).url;
-    }
-
     private void loadCategoriesTab() {
         rvFilterPills.setVisibility(View.VISIBLE);
+        List<CategoryOption> dynamicCats = YanRepository.getDynamicCategories();
         List<PillAdapter.PillItem> cats = new ArrayList<>();
-        for (CategoryOption c : YanRepository.CATEGORIES) {
+        for (CategoryOption c : dynamicCats) {
             cats.add(new PillAdapter.PillItem(c.slug, c.label));
         }
         filterPillAdapter.submitList(cats, 0);
-        activeCategoryUrl = YanRepository.CATEGORIES.get(0).url;
+        activeCategoryUrl = dynamicCats.get(0).url;
         currentPage = 1;
         loadCategory(activeCategoryUrl, 1, false);
     }
 
     private void loadCategory(String url, int page, boolean append) {
+        cancelActiveRequest();
         final int token = ++tabRequestToken;
         showLoading();
         txtBrowseEmpty.setVisibility(View.GONE);
-        repo.loadCategoryPage(url, page, new YanRepository.Callback<YanRepository.PageResult>() {
+        activeRequestHandle = repo.loadCategoryPage(url, page, new YanRepository.Callback<YanRepository.PageResult>() {
             @Override
             public void onSuccess(YanRepository.PageResult result) {
                 if (token != tabRequestToken
@@ -585,18 +948,18 @@ public class MainActivity extends AppCompatActivity {
                         || isFinishing() || isDestroyed()) {
                     return;
                 }
-                hideOverlays();
                 currentPage = page;
                 hasNextPage = result.hasNext;
                 if (append) {
-                    browseAdapter.appendList(result.items);
+                    browseAdapter.appendItems(result.items);
                 } else {
                     browseAdapter.submitList(result.items);
                     rvBrowseGrid.scrollToPosition(0);
                 }
                 btnLoadMore.setVisibility(hasNextPage ? View.VISIBLE : View.GONE);
-                txtBrowseEmpty.setText("Chưa có phim nào trong mục này.");
+                txtBrowseEmpty.setText(R.string.empty_category);
                 txtBrowseEmpty.setVisibility((!append && result.items.isEmpty()) ? View.VISIBLE : View.GONE);
+                hideOverlays(true);
             }
 
             @Override
@@ -616,10 +979,10 @@ public class MainActivity extends AppCompatActivity {
         int histCount = store.getHistory().size();
         int favCount = store.getFavorites().size();
         List<PillAdapter.PillItem> pills = new ArrayList<>();
-        pills.add(new PillAdapter.PillItem("history", "Lịch sử đã xem (" + histCount + ")"));
-        pills.add(new PillAdapter.PillItem("favorites", "Phim yêu thích (" + favCount + ")"));
+        pills.add(new PillAdapter.PillItem("history", getString(R.string.history_title_count, histCount)));
+        pills.add(new PillAdapter.PillItem("favorites", getString(R.string.favorites_title_count, favCount)));
         if (histCount > 0) {
-            pills.add(new PillAdapter.PillItem("clear_history", "Xóa lịch sử"));
+            pills.add(new PillAdapter.PillItem("clear_history", getString(R.string.clear_history)));
         }
         filterPillAdapter.submitList(pills, libraryMode);
         showLibraryMode(libraryMode);
@@ -630,8 +993,8 @@ public class MainActivity extends AppCompatActivity {
         List<MovieItem> items = mode == 0 ? store.getHistoryAsMovies() : store.getFavorites();
         browseAdapter.submitList(items);
         txtBrowseEmpty.setText(mode == 0
-                ? "Bạn chưa xem bộ phim nào trên TV."
-                : "Chưa có phim yêu thích. Nhấn Yêu thích trong trang chi tiết phim.");
+                ? R.string.empty_history_tv
+                : R.string.empty_favorites_hint);
         txtBrowseEmpty.setVisibility(items.isEmpty() ? View.VISIBLE : View.GONE);
     }
 
@@ -659,8 +1022,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showLoading() {
+        View cur = getCurrentFocus();
+        if (cur != null && cur != loadingView && cur != btnRetry && cur != btnErrorOfflineLib) {
+            lastFocusedBeforeOverlay = cur;
+        }
         loadingView.setVisibility(View.VISIBLE);
         errorView.setVisibility(View.GONE);
+        loadingView.requestFocus();
     }
 
     private void showError(String msg) {
@@ -670,17 +1038,47 @@ public class MainActivity extends AppCompatActivity {
         btnRetry.requestFocus();
     }
 
-    private void hideOverlays() {
+    private void hideOverlays(boolean restoreFocus) {
+        boolean wasVisible = loadingView.getVisibility() == View.VISIBLE
+                || errorView.getVisibility() == View.VISIBLE;
         loadingView.setVisibility(View.GONE);
         errorView.setVisibility(View.GONE);
+        if (restoreFocus && wasVisible) {
+            uiHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (lastFocusedBeforeOverlay != null && lastFocusedBeforeOverlay.isShown()
+                        && lastFocusedBeforeOverlay.isFocusable()) {
+                    lastFocusedBeforeOverlay.requestFocus();
+                } else if (currentTab == TabMode.HOME && heroCard != null && heroCard.isShown()) {
+                    heroCard.requestFocus();
+                } else if (currentTab != TabMode.HOME && rvBrowseGrid != null && browseAdapter.getItemCount() > 0) {
+                    rvBrowseGrid.requestFocus();
+                } else {
+                    tabHome.requestFocus();
+                }
+            });
+        }
     }
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_BACK && currentTab != TabMode.HOME) {
-            switchTab(TabMode.HOME);
-            tabHome.requestFocus();
-            return true;
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (currentTab != TabMode.HOME) {
+                switchTab(TabMode.HOME);
+                tabHome.requestFocus();
+                return true;
+            }
+            if (homeScroll != null && homeScroll.getScrollY() > 40) {
+                homeScroll.smoothScrollTo(0, 0);
+                if (heroCard != null) heroCard.requestFocus();
+                return true;
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastBackHomeMs > 2000L) {
+                lastBackHomeMs = now;
+                showToast("Nhấn Back lần nữa để thoát ứng dụng");
+                return true;
+            }
         }
         return super.onKeyDown(keyCode, event);
     }

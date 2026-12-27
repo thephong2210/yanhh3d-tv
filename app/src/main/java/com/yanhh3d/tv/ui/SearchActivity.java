@@ -1,9 +1,11 @@
 package com.yanhh3d.tv.ui;
 
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.speech.RecognizerIntent;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.KeyEvent;
@@ -18,8 +20,10 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.recyclerview.widget.SimpleItemAnimator;
 
 import com.yanhh3d.tv.R;
+import com.yanhh3d.tv.data.RequestHandle;
 import com.yanhh3d.tv.data.WatchStore;
 import com.yanhh3d.tv.data.YanRepository;
 import com.yanhh3d.tv.model.MovieItem;
@@ -29,6 +33,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class SearchActivity extends AppCompatActivity {
+
+    private static final int REQ_VOICE_SEARCH = 4001;
 
     private static final String[] QUICK_TAGS = {
             "Tiên Nghịch",
@@ -46,7 +52,7 @@ public class SearchActivity extends AppCompatActivity {
     private WatchStore store;
     private EditText edtSearch;
     private TextView btnDoSearch, txtEmpty, txtResultCount;
-    private View btnBack, btnClearSearch, sectionRecent;
+    private View btnBack, btnVoiceSearch, btnClearSearch, sectionRecent;
     private ProgressBar progressBar;
     private RecyclerView rvRecentTags, rvTags, rvResults;
 
@@ -55,6 +61,7 @@ public class SearchActivity extends AppCompatActivity {
     private TextView btnLoadMore;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Runnable pendingSearch;
+    private RequestHandle activeSearchHandle;
     private int searchToken = 0;
     private String activeQuery = "";
     private int currentPage = 1;
@@ -66,9 +73,10 @@ public class SearchActivity extends AppCompatActivity {
         setContentView(R.layout.activity_search);
 
         repo = YanRepository.getInstance();
-        store = new WatchStore(this);
+        store = WatchStore.getInstance(this);
 
         btnBack = findViewById(R.id.btn_back);
+        btnVoiceSearch = findViewById(R.id.btn_voice_search);
         btnClearSearch = findViewById(R.id.btn_clear_search);
         sectionRecent = findViewById(R.id.section_recent_searches);
         edtSearch = findViewById(R.id.edt_search);
@@ -82,10 +90,13 @@ public class SearchActivity extends AppCompatActivity {
         btnLoadMore = findViewById(R.id.btn_search_load_more);
 
         btnBack.setOnClickListener(v -> finish());
-        btnBack.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.05f));
-        btnClearSearch.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.05f));
-        btnDoSearch.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.04f));
-        btnLoadMore.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.04f));
+        btnBack.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.05f, 4f));
+        btnClearSearch.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.05f, 4f));
+        btnDoSearch.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.04f, 4f));
+        btnLoadMore.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.04f, 4f));
+
+        setupVoiceSearch();
+
         btnClearSearch.setOnClickListener(v -> {
             edtSearch.setText("");
             edtSearch.requestFocus();
@@ -97,11 +108,14 @@ public class SearchActivity extends AppCompatActivity {
         });
 
         resultsAdapter = new MovieCardAdapter(this::openDetail);
-        rvResults.setLayoutManager(new GridLayoutManager(this, 5));
+        resultsAdapter.setFillParentWidth(true);
+        rvResults.setLayoutManager(new GridLayoutManager(this, computeGridSpanCount()));
         rvResults.setAdapter(resultsAdapter);
+        disableChangeAnimations(rvResults);
 
-        recentAdapter = new PillAdapter((item, pos) -> {
+        recentAdapter = new PillAdapter((pos, item) -> {
             if ("__clear__".equals(item.id)) {
+                edtSearch.requestFocus();
                 store.clearRecentSearches();
                 refreshRecentSearches();
                 return;
@@ -112,19 +126,21 @@ public class SearchActivity extends AppCompatActivity {
         });
         rvRecentTags.setLayoutManager(new LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false));
         rvRecentTags.setAdapter(recentAdapter);
+        disableChangeAnimations(rvRecentTags);
         refreshRecentSearches();
 
         List<PillAdapter.PillItem> tags = new ArrayList<>();
         for (String t : QUICK_TAGS) {
             tags.add(new PillAdapter.PillItem(t, t));
         }
-        PillAdapter tagAdapter = new PillAdapter((item, pos) -> {
+        PillAdapter tagAdapter = new PillAdapter((pos, item) -> {
             edtSearch.setText(item.label);
             edtSearch.setSelection(item.label.length());
             runFullSearch(item.label);
         });
         rvTags.setLayoutManager(new LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false));
         rvTags.setAdapter(tagAdapter);
+        disableChangeAnimations(rvTags);
         tagAdapter.submitList(tags, -1);
 
         btnDoSearch.setOnClickListener(v -> runFullSearch(edtSearch.getText().toString()));
@@ -153,6 +169,7 @@ public class SearchActivity extends AppCompatActivity {
                     handler.postDelayed(pendingSearch, 400L);
                 } else {
                     searchToken++;
+                    if (activeSearchHandle != null) activeSearchHandle.cancel();
                     activeQuery = "";
                     hasNextPage = false;
                     progressBar.setVisibility(View.GONE);
@@ -170,6 +187,65 @@ public class SearchActivity extends AppCompatActivity {
         edtSearch.requestFocus();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        UiUtils.refreshReducedMotion(this);
+    }
+
+    private void disableChangeAnimations(RecyclerView rv) {
+        if (rv != null && rv.getItemAnimator() instanceof SimpleItemAnimator) {
+            ((SimpleItemAnimator) rv.getItemAnimator()).setSupportsChangeAnimations(false);
+        }
+    }
+
+    private int computeGridSpanCount() {
+        float dpWidth = getResources().getDisplayMetrics().widthPixels
+                / getResources().getDisplayMetrics().density;
+        float availDp = Math.max(320f, dpWidth - 108f);
+        return Math.max(3, Math.min(7, (int) Math.floor(availDp / 160f)));
+    }
+
+    private void setupVoiceSearch() {
+        if (btnVoiceSearch == null) return;
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        PackageManager pm = getPackageManager();
+        if (intent.resolveActivity(pm) != null) {
+            btnVoiceSearch.setVisibility(View.VISIBLE);
+            btnVoiceSearch.setOnFocusChangeListener((v, f) -> UiUtils.applyFocusScale(v, f, 1.05f, 4f));
+            btnVoiceSearch.setOnClickListener(v -> {
+                try {
+                    Intent voiceIntent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                    voiceIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                    voiceIntent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "vi-VN");
+                    voiceIntent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Nói tên phim hoạt hình 3D...");
+                    startActivityForResult(voiceIntent, REQ_VOICE_SEARCH);
+                } catch (Throwable ignored) {
+                    txtEmpty.setText(R.string.voice_search_unsupported);
+                    txtEmpty.setVisibility(View.VISIBLE);
+                }
+            });
+        } else {
+            btnVoiceSearch.setVisibility(View.GONE);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_VOICE_SEARCH && resultCode == RESULT_OK && data != null) {
+            ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+            if (matches != null && !matches.isEmpty()) {
+                String spoken = matches.get(0).trim();
+                if (!spoken.isEmpty()) {
+                    edtSearch.setText(spoken);
+                    edtSearch.setSelection(spoken.length());
+                    runFullSearch(spoken);
+                }
+            }
+        }
+    }
+
     private void refreshRecentSearches() {
         List<String> recent = store.getRecentSearches();
         if (recent.isEmpty()) {
@@ -180,7 +256,7 @@ public class SearchActivity extends AppCompatActivity {
         for (String q : recent) {
             pills.add(new PillAdapter.PillItem(q, q));
         }
-        pills.add(new PillAdapter.PillItem("__clear__", "Xóa lịch sử tìm"));
+        pills.add(new PillAdapter.PillItem("__clear__", getString(R.string.clear_search_history)));
         recentAdapter.submitList(pills, -1);
         sectionRecent.setVisibility(View.VISIBLE);
     }
@@ -191,7 +267,7 @@ public class SearchActivity extends AppCompatActivity {
         hasNextPage = false;
         progressBar.setVisibility(View.VISIBLE);
         txtEmpty.setVisibility(View.GONE);
-        repo.liveSearch(query, new YanRepository.Callback<List<MovieItem>>() {
+        activeSearchHandle = repo.liveSearch(query, new YanRepository.Callback<List<MovieItem>>() {
             @Override
             public void onSuccess(List<MovieItem> result) {
                 if (token != searchToken || isFinishing() || isDestroyed()) return;
@@ -206,6 +282,10 @@ public class SearchActivity extends AppCompatActivity {
             public void onError(String message) {
                 if (token != searchToken || isFinishing() || isDestroyed()) return;
                 progressBar.setVisibility(View.GONE);
+                if (resultsAdapter.getItemCount() == 0) {
+                    txtEmpty.setText(message);
+                    txtEmpty.setVisibility(View.VISIBLE);
+                }
             }
         });
     }
@@ -216,7 +296,9 @@ public class SearchActivity extends AppCompatActivity {
             return;
         }
         txtResultCount.setVisibility(View.VISIBLE);
-        txtResultCount.setText(hasMore ? ("Hiển thị " + count + "+ kết quả") : ("Tìm thấy " + count + " kết quả"));
+        txtResultCount.setText(getString(
+                hasMore ? R.string.search_result_count_more : R.string.search_result_count_exact,
+                count));
     }
 
     private void runFullSearch(String query) {
@@ -234,13 +316,16 @@ public class SearchActivity extends AppCompatActivity {
     }
 
     private void runFullSearchPage(String q, int page, boolean append) {
+        if (activeSearchHandle != null) {
+            activeSearchHandle.cancel();
+        }
         final int token = ++searchToken;
         progressBar.setVisibility(View.VISIBLE);
         txtEmpty.setVisibility(View.GONE);
         if (!append) {
             btnLoadMore.setVisibility(View.GONE);
         }
-        repo.fullSearch(q, page, new YanRepository.Callback<YanRepository.PageResult>() {
+        activeSearchHandle = repo.fullSearch(q, page, new YanRepository.Callback<YanRepository.PageResult>() {
             @Override
             public void onSuccess(YanRepository.PageResult result) {
                 if (token != searchToken || isFinishing() || isDestroyed()) return;
@@ -248,12 +333,20 @@ public class SearchActivity extends AppCompatActivity {
                 currentPage = page;
                 hasNextPage = result.hasNext;
                 if (append) {
-                    resultsAdapter.appendList(result.items);
+                    resultsAdapter.appendItems(result.items);
                 } else {
                     resultsAdapter.submitList(result.items);
                     rvResults.scrollToPosition(0);
                     if (!result.items.isEmpty()) {
-                        rvResults.requestFocus();
+                        rvResults.post(() -> {
+                            if (token != searchToken || isFinishing() || isDestroyed()) return;
+                            RecyclerView.ViewHolder vh = rvResults.findViewHolderForAdapterPosition(0);
+                            if (vh != null) {
+                                vh.itemView.requestFocus();
+                            } else {
+                                rvResults.requestFocus();
+                            }
+                        });
                     }
                 }
                 updateResultCount(resultsAdapter.getItemCount(), hasNextPage);
@@ -288,6 +381,10 @@ public class SearchActivity extends AppCompatActivity {
         super.onDestroy();
         if (pendingSearch != null) {
             handler.removeCallbacks(pendingSearch);
+        }
+        if (activeSearchHandle != null) {
+            activeSearchHandle.cancel();
+            activeSearchHandle = null;
         }
     }
 }
