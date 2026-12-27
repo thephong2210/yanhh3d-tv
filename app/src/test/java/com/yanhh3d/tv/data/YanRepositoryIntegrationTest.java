@@ -9,6 +9,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
@@ -36,10 +37,10 @@ public class YanRepositoryIntegrationTest {
     public void setUp() throws Exception {
         YanRepository.resetForTest();
         server = new MockWebServer();
-        server.start();
-        String base = server.url("").toString();
-        if (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        server.start(InetAddress.getByName("127.0.0.1"), 0);
+        String base = "http://127.0.0.1:" + server.getPort();
         YanParser.setBaseUrl(base);
+        assertEquals(base, YanParser.getBaseUrl());
         YanRepository.initSnapshotDirForTest(tempFolder.newFolder("snapshots"));
     }
 
